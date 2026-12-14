@@ -1,17 +1,21 @@
+---
+status: Proposed
+date: YYYY-MM-DD
+area: <area>
+# summary: "a fuller line for the index, when the title isn't enough (160 characters at most)"
+builds-on: []
+amends: []
+supersedes: []
+enforced-by: []
+---
+
 # NNNN. The decision, stated as a sentence
 
-- **Status:** Proposed
-- **Date:** YYYY-MM-DD
-- **Builds on:** [NNNN](NNNN-short-title.md) (what this relies on)
-- **Amends:** [NNNN](NNNN-short-title.md) (the part of it this changes)
-- **Supersedes:** [NNNN](NNNN-short-title.md) (what this replaces)
-- **Plan:** [plan-name.md](plan-name.md)
-
-<!-- Keep Status and Date. Delete the other header lines you don't need. -->
+In the context of (the situation), facing (the concern), we decided (the option) and not (the alternatives), to achieve (the quality we wanted), accepting (the cost).
 
 ## Context
 
-What problem or constraint forced a choice? Include facts that may change later, such as prices, limits and versions, with the date you checked them.
+What problem or constraint forced a choice? Facts that may change later, such as prices, limits and versions, carry the date you checked them.
 
 ## Decision
 
@@ -27,7 +31,21 @@ What we're doing, in one or two paragraphs or a short numbered list.
 What gets easier, what gets harder, what we now have to remember, and what would make us revisit this.
 
 <!--
-Sections added later, when they apply. Copy the one you need above this comment.
+Front matter:
+- status: Proposed, Accepted or Rejected, with a short note in brackets if needed: "Proposed (phase 1 built)".
+  "Superseded" and "amended by" aren't written here: they're worked out from the records that supersede or amend
+  this one.
+- area: the slug of an area page, architecture-<area>.md.
+- builds-on, amends, supersedes: the records this one builds on or changes, as ["0003", "0012"]. Say what it changed
+  in brackets: ["0003 (the retry limit)"]. The links are written only here, on the newer record: sync shows them,
+  notes and all, in the other records' headers and the index.
+- enforced-by: what fails when the decision is broken. A test ("tests/test_x.py::test_y"), a check or a hook
+  ("scripts/check_x.sh"), or "review" when nothing can check it. Needed once the record is Accepted.
+
+Keep the record under 600 words: the research goes in the plan or a notes file it links. The rule this decision
+sets goes on the area page's Rules today, in the same commit.
+
+Sections added later, when they apply:
 
 ## The owner's calls (YYYY-MM-DD)
 
@@ -35,14 +53,5 @@ Sections added later, when they apply. Copy the one you need above this comment.
 
 ## As built (YYYY-MM-DD)
 
-What was built, and what differs from the decision above.
-
-## Update (YYYY-MM-DD)
-
-A small finding about this decision. When a record already has five updates, write a new record that states
-the current design and supersedes this one instead of adding a sixth.
-
-## Smaller calls
-
-- **YYYY-MM-DD:** one small call (an order, a colour, a label), in one line.
+What was built, and what differs from the decision above. Set the status to Accepted in the same commit.
 -->

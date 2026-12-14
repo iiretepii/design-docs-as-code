@@ -6,7 +6,7 @@ _Last updated: {{DATE}}_
 
 ## Areas
 
-Each area has its own page with its components and the data it keeps; its decision records are under the same name in the [index](README.md). This page keeps what crosses the areas: the parts, how they connect, and how data moves between them.
+Each area has its own page: the rules it keeps today, its components, the data it keeps and its decision records, which are also under the same name in the [index](README.md). This page keeps what crosses the areas: the parts, how they connect, and how data moves between them.
 
 | Area | What's in it |
 |---|---|

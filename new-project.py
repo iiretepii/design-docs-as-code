@@ -11,9 +11,11 @@ The slug comes from the name when you don't give one. List the area that covers 
 record, about this setup itself, goes under it. Without --area you get Core and Operations.
 
 It creates docs/design/ (the overview, a page per area, the index, the first record and the templates) and
-scripts/check_design_docs.py, adds the design-decisions section to CLAUDE.md (creating it if needed), and runs
-the check. It never overwrites: it stops if docs/design/ already has files or the check script already exists.
-Needs only Python 3.
+scripts/design_docs.py, adds the design-decisions section to CLAUDE.md (creating it if needed) and to AGENTS.md if
+there is one, installs a git pre-commit hook that runs the check (unless --no-hook, or a hook is already there),
+writes a GitHub Actions workflow with --ci github, then generates the index and runs the check.
+It never overwrites: it stops if docs/design/ already has files or scripts/design_docs.py exists.
+Needs Python 3.9 or later, and git for the hook.
 """
 from __future__ import annotations
 
@@ -28,6 +30,21 @@ from pathlib import Path
 KIT = Path(__file__).resolve().parent / "template"
 DEFAULT_AREAS = ["Core: the main features", "Operations: hosting, deploys, tooling, tests and these docs"]
 SECTION = "## Design decisions"
+HOOK = """#!/bin/sh
+# Keep the design docs in step (design-docs-as-code): generated parts current, links and rules intact.
+python3 scripts/design_docs.py check || exit 1
+"""
+WORKFLOW = """name: design docs
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - run: python3 scripts/design_docs.py check
+"""
 
 
 def parse_area(spec: str) -> dict:
@@ -50,19 +67,51 @@ def words_list(items: list[str]) -> str:
     return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
 
 
+def add_section(path: Path, template: str) -> str:
+    if not path.exists():
+        path.write_text(template)
+        return f"created {path.name}"
+    if SECTION in path.read_text():
+        return f"{path.name} already has a '{SECTION}' section; left it as it is"
+    path.write_text(path.read_text().rstrip("\n") + "\n\n" + template[template.index(SECTION):])
+    return f"added the design-decisions section to the end of {path.name}"
+
+
+def install_hook(target: Path) -> str:
+    res = subprocess.run(["git", "-C", str(target), "rev-parse", "--git-path", "hooks"], capture_output=True,
+                         text=True)
+    if res.returncode:
+        return "no pre-commit hook: not a git repository yet (after git init, run new-project.py's HOOK lines)"
+    hooks = Path(res.stdout.strip())
+    hooks = hooks if hooks.is_absolute() else target / hooks
+    hook = hooks / "pre-commit"
+    if hook.exists():
+        if "design_docs.py" in hook.read_text(errors="ignore"):
+            return "the pre-commit hook already runs the check"
+        return (f"{hook} already exists, so it was left alone: add the line "
+                "'python3 scripts/design_docs.py check || exit 1' to it")
+    hooks.mkdir(parents=True, exist_ok=True)
+    hook.write_text(HOOK)
+    hook.chmod(0o755)
+    return f"installed a pre-commit hook that runs the check ({hook.relative_to(target)})"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("target", type=Path, help="the project's folder (created if it doesn't exist)")
     ap.add_argument("--name", required=True, help="the project's name, as people say it")
     ap.add_argument("--area", action="append", default=[], help='"Name", "Name: what\'s in it" or "Name=slug: ..."')
+    ap.add_argument("--no-hook", action="store_true", help="don't install the git pre-commit hook")
+    ap.add_argument("--ci", choices=["github"], help="also write a CI workflow that runs the check")
     args = ap.parse_args()
 
     target = args.target.expanduser().resolve()
-    design, check = target / "docs" / "design", target / "scripts" / "check_design_docs.py"
+    design, script = target / "docs" / "design", target / "scripts" / "design_docs.py"
     if design.exists() and any(design.iterdir()):
-        sys.exit(f"{design} already has files; this only sets up a project that has none")
-    if check.exists():
-        sys.exit(f"{check} already exists")
+        sys.exit(f"{design} already has files; this only sets up a project that has none "
+                 "(to move docs from the old layout, copy the script and run its adopt command)")
+    if script.exists():
+        sys.exit(f"{script} already exists")
 
     areas = [parse_area(a) for a in (args.area or DEFAULT_AREAS)]
     slugs = [a["slug"] for a in areas]
@@ -70,21 +119,12 @@ def main() -> int:
         sys.exit(f"two areas have the same slug: {slugs}")
 
     today = datetime.date.today().isoformat()
-    first = (KIT / "docs/design/0001-record-design-decisions.md").read_text()
-    first_title = first.splitlines()[0].removeprefix("# 0001. ")
-    sections = []
-    for i, a in enumerate(areas):
-        rows = ""
-        if i == len(areas) - 1:
-            rows = f"| [0001](0001-record-design-decisions.md) | {first_title} | Accepted |\n"
-        sections.append(f"### {a['name']}\n\nHow it works: [{a['page']}]({a['page']}).\n\n"
-                        f"| # | Decision | Status |\n|---|---|---|\n{rows}")
     values = {
         "PROJECT": args.name,
         "DATE": today,
-        "AREA_SECTIONS": "\n".join(sections),
         "AREA_ROWS": "\n".join(f"| [{a['name']}]({a['page']}) | {a['scope'] or '…'} |" for a in areas),
         "AREA_LIST": words_list([f"[{a['name']}]({a['page']})" for a in areas]),
+        "LAST_AREA": areas[-1]["slug"],
     }
 
     design.mkdir(parents=True, exist_ok=True)
@@ -96,33 +136,37 @@ def main() -> int:
         scope = a["scope"] or "… (what this area covers)"
         (design / a["page"]).write_text(fill(area_template, {"AREA": a["name"], "DATE": today, "SCOPE": scope}))
 
-    check.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(KIT / "scripts/check_design_docs.py", check)
-    check.chmod(0o755)
+    script.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(KIT / "scripts/design_docs.py", script)
+    script.chmod(0o755)
 
-    claude_template = fill((KIT / "CLAUDE.md").read_text(), values)
-    claude = target / "CLAUDE.md"
-    if not claude.exists():
-        claude.write_text(claude_template)
-        claude_note = "created CLAUDE.md"
-    elif SECTION in claude.read_text():
-        claude_note = f"CLAUDE.md already has a '{SECTION}' section; left it as it is"
-    else:
-        section = claude_template[claude_template.index(SECTION):]
-        existing = claude.read_text().rstrip("\n")
-        claude.write_text(existing + "\n\n" + section)
-        claude_note = "added the design-decisions section to the end of CLAUDE.md"
+    agent_template = fill((KIT / "CLAUDE.md").read_text(), values)
+    notes = [add_section(target / "CLAUDE.md", agent_template)]
+    if (target / "AGENTS.md").exists():
+        notes.append(add_section(target / "AGENTS.md", agent_template))
+    if not args.no_hook:
+        notes.append(install_hook(target))
+    if args.ci == "github":
+        workflow = target / ".github" / "workflows" / "design-docs.yml"
+        if workflow.exists():
+            notes.append(f"{workflow.relative_to(target)} already exists; left it as it is")
+        else:
+            workflow.parent.mkdir(parents=True, exist_ok=True)
+            workflow.write_text(WORKFLOW)
+            notes.append(f"wrote {workflow.relative_to(target)}")
 
+    subprocess.run([sys.executable, str(script), "--root", str(target), "sync"], capture_output=True, check=True)
     print(f"Set up the design docs for {args.name} in {target}:")
     print(f"  docs/design/: README.md, architecture.md, 0001, templates/ and {len(areas)} area page(s): "
           + ", ".join(a["page"] for a in areas))
-    print("  scripts/check_design_docs.py")
-    print(f"  {claude_note}")
+    print("  scripts/design_docs.py")
+    for note in notes:
+        print(f"  {note}")
     print(flush=True)
-    result = subprocess.run([sys.executable, str(check), str(design)])
+    result = subprocess.run([sys.executable, str(script), "--root", str(target), "check"])
     print()
-    print("Next: describe the project at the top of docs/design/architecture.md, fill in what each area covers,")
-    print("and run the check before each commit (see design-docs-as-code's README for pytest, pre-commit and CI).")
+    print("Next: describe the project at the top of docs/design/architecture.md, say what each area covers, and")
+    print("commit it all as the project's first design commit.")
     return result.returncode
 
 

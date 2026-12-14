@@ -1,14 +1,19 @@
-# Plan: what it builds, in a few words (records NNNN–NNNN)
+---
+status: proposed
+date: YYYY-MM-DD
+records: ["NNNN", "NNNN"]
+# summary: "a line for the index's Plans list, when the title isn't enough"
+---
+
+# Plan: what it builds, in a few words
 
 - **Status:** proposed (YYYY-MM-DD), not approved. Nothing here starts until the owner answers the calls below and approves the plan.
-- **Date:** YYYY-MM-DD
-- **Records:**
-  - [NNNN](NNNN-short-title.md): what it decides.
-  - [NNNN](NNNN-short-title.md): what it decides.
-- **Supersedes:** [NNNN](NNNN-short-title.md) (delete this line if nothing)
 
 <!--
-The status line changes as the plan moves, and keeps the owner's words:
+Front matter: status is proposed, open (approved, being built), on-hold or finished, and places the plan in the
+index's Plans list. records lists the records the plan builds; each record's header links back to the plan.
+
+The status line above tells the story, in the owner's words:
   approved by the owner (YYYY-MM-DD, "Approve, start phase 1"). Phase 1 deployed (YYYY-MM-DD).
   finished (YYYY-MM-DD): every phase deployed.
   on hold (YYYY-MM-DD): why, and what would restart it.
@@ -33,8 +38,8 @@ Why this change, in two or three sentences. The research and the reasoning are i
 
 - **Before committing:**
   - The tests pass, with new tests for every change.
-  - Each record a phase completes moves from Proposed to Accepted, with what was built.
-  - The area pages, the index, CLAUDE.md and the user guides change in the same commit when they're affected.
+  - Each record a phase completes moves from Proposed to Accepted, with what was built and what enforces it.
+  - The area pages' Rules today, CLAUDE.md and the user guides change in the same commit when they're affected, and `python3 scripts/design_docs.py sync` and `check` have run.
 - **Shipping:** the owner's OK before every commit, push and deploy.
 - **Never:** the project's hard lines (what this work must not do, whatever a phase needs).
 

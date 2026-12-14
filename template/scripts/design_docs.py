@@ -1,0 +1,1249 @@
+#!/usr/bin/env python3
+"""Keep the design docs in step: decision records, area pages, plans and the index.
+
+    python3 scripts/design_docs.py check        exits 1 and lists what's wrong (the default)
+    python3 scripts/design_docs.py sync         rewrites the generated parts from the front matter
+    python3 scripts/design_docs.py new "The decision, as a sentence" --area <area>
+                                                claims the next number and writes a record from the template
+    python3 scripts/design_docs.py reserve [kind]
+                                                claims the next number of a kind (records, or one in NUMBERED)
+    python3 scripts/design_docs.py renumber docs/design/NNNN-title.md
+                                                moves a record that collided onto the next free number
+    python3 scripts/design_docs.py adopt        moves docs from the old layout (header bullets, a hand-kept index)
+
+The generated parts sit between "<!-- BEGIN GENERATED name ... -->" and "<!-- END GENERATED name -->" lines: the
+plans and the index in README.md, each area page's list of records, and each record's header. Don't edit them by
+hand. After a merge conflict inside one, keep either side and run sync.
+
+A number is claimed through git, as a ref (refs/design-docs/<kind>/<number>) that must not exist yet, so agents
+working in worktrees of one clone can't take the same number. With --remote, or RESERVE_REMOTE below, the claim is
+pushed too, for agents working from other clones.
+
+Needs Python 3.9 or later. reserve, new and renumber also need git.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import difflib
+import json
+import os
+import re
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+
+# ---- Settings a project may change -------------------------------------------------------------------------------
+TITLE_MAX = 160             # characters in a record's title or summary: its line in the index
+MAX_WORDS = 600             # words in a record, not counting its header, the owner's calls or "As built"
+STRICT_FROM = "0000-00-00"  # records dated before this skip the title, word and enforced-by rules (adopt sets it)
+PAGE_WORDS = 3000           # an area page or the overview past this gets a warning
+RESERVE_REMOTE = None       # e.g. "origin": claim numbers there as well, for agents working from other clones
+NUMBERED = {                # kind: (its files, relative to the project; digits). Two files of a kind can't share one.
+    "records": ("docs/design/[0-9][0-9][0-9][0-9]-*.md", 4),
+    # "migrations": ("app/sql/[0-9][0-9][0-9]_*.sql", 3),
+}
+CITATION = re.compile(r"\bADRs? (\d{4})\b")  # how code cites a record: "ADR" and its number, in a comment
+SKIP_CITATIONS_IN = ("docs/design/",)       # paths whose citations aren't checked
+# -------------------------------------------------------------------------------------------------------------------
+
+OWN_STATUSES = ("Proposed", "Accepted", "Rejected")
+IN_EFFECT = ("proposed", "accepted")
+PLAN_STATUSES = ("proposed", "open", "on-hold", "finished")
+PLAN_GROUPS = (("open", "Open"), ("proposed", "Proposed, not started"), ("on-hold", "On hold"),
+               ("finished", "Finished"))
+RECORD_KEYS = ("status", "date", "area", "summary", "builds-on", "amends", "supersedes", "related", "enforced-by")
+PLAN_KEYS = ("status", "date", "summary", "records")
+LINK_KEYS = (("builds-on", "Builds on", "Builds on"), ("amends", "Amends", "Would amend"),
+             ("supersedes", "Supersedes", "Would supersede"), ("related", "Related", "Related"))
+LAST_SECTION = "Superseded and rejected"
+NONE_YET = "_None yet._"
+
+BEGIN = "<!-- BEGIN GENERATED {name}: written by `python3 scripts/design_docs.py sync`; don't edit -->"
+END = "<!-- END GENERATED {name} -->"
+RULES_HEADING = re.compile(r"^## Rules today[ \t]*$", re.M)
+RECORD_LINK = re.compile(r"\[(\d{4})\]\((\d{4}-[^)\s#]+\.md)(?:#[^)]*)?\)")
+DOC_LINK = re.compile(r"\]\(([^)\s]+)\)")
+DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+LINK_ITEM = re.compile(r"^(\d{4})(?:\s+\((.+)\))?$", re.S)  # "0004", or "0004 (what it changed)"
+BARE_ID = re.compile(r"(?<![\w/.\[-])(0\d{3})(?![\w\]-])")  # a record number written out in a note
+
+
+# ---- Small helpers -------------------------------------------------------------------------------------------------
+
+def read(p: Path) -> str:
+    return p.read_text(encoding="utf-8").replace("\r\n", "\n")
+
+
+def write(p: Path, text: str) -> None:
+    p.write_text(text, encoding="utf-8")
+
+
+def words(text: str) -> int:
+    return len(re.findall(r"\w+(?:['’]\w+)*", text))
+
+
+def first_word(text: str) -> str:
+    m = re.search(r"[A-Za-z]+", text)
+    return m.group(0) if m else ""
+
+
+def no_comments(text: str) -> str:
+    return re.sub(r"<!--.*?-->", "", text, flags=re.S)
+
+
+def git(root: Path, *args: str, stdin: str | None = None) -> subprocess.CompletedProcess:
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, input=stdin, env=env)
+
+
+# ---- Front matter: "key: value" lines and lists, a strict subset of YAML that any YAML reader also accepts ---------
+
+def parse_front(text: str) -> tuple[dict | None, str, list[str]]:
+    """The front matter as a dict, the text after it, and any lines it couldn't read."""
+    if not text.startswith("---\n"):
+        return None, text, []
+    end = text.find("\n---\n", 3)
+    if end < 0:
+        return None, text, ["its front matter has no closing '---' line"]
+    data, errors, list_key = {}, [], None
+    for line in text[4:end].split("\n"):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        item = re.match(r"[ \t]*-[ \t]+(.*)$", line)
+        if item and list_key:
+            try:
+                data[list_key].append(_item(item.group(1), list_key, errors))
+            except ValueError as e:
+                errors.append(f"can't read {list_key}: {e}")
+            continue
+        list_key = None
+        m = re.match(r"([a-z][a-z-]*):(?:[ \t]+(.*))?$", line)
+        if not m:
+            errors.append(f"can't read the front matter line {line!r}")
+            continue
+        key, value = m.group(1), (m.group(2) or "").strip()
+        if not value:
+            data[key], list_key = [], key  # a list on the lines below, or nothing
+            continue
+        try:
+            if value.startswith("["):
+                if not value.endswith("]"):
+                    raise ValueError("a list must close on the same line")
+                data[key] = [_item(v, key, errors) for v in _split(value[1:-1])]
+            else:
+                data[key] = _scalar(value)
+        except ValueError as e:
+            errors.append(f"can't read {key}: {e}")
+    return data, text[end + 5:], errors
+
+
+def _item(raw: str, key: str, errors: list[str]) -> str:
+    if re.fullmatch(r"\d+", raw.strip()):
+        errors.append(f'quote {raw.strip()} in {key} ("{raw.strip()}"): a YAML reader takes it for a number')
+    return _scalar(raw)
+
+
+def _split(s: str) -> list[str]:
+    items, cur, quote = [], "", None
+    for ch in s:
+        if quote:
+            cur += ch
+            if ch == quote and not cur.endswith("\\" + quote):
+                quote = None
+        elif ch in "\"'":
+            quote, cur = ch, cur + ch
+        elif ch == ",":
+            items.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    items.append(cur)
+    return [i.strip() for i in items if i.strip()]
+
+
+def _scalar(v: str) -> str:
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] == '"':
+        try:
+            return json.loads(v)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"bad quoted text {v!r}") from e
+    if len(v) >= 2 and v[0] == v[-1] == "'":
+        return v[1:-1].replace("''", "'")
+    return v
+
+
+def _quote(v: str) -> str:
+    plain = (v and v == v.strip() and ": " not in v and " #" not in v and not v.endswith(":")
+             and v[0] not in "[]{}#&*!|>'\"%@`,?-")
+    return v if plain else json.dumps(v, ensure_ascii=False)
+
+
+def dump_front(data: dict, keys: tuple) -> str:
+    lines = ["---"]
+    for k in keys:
+        if k not in data or data[k] in (None, "", []):
+            continue
+        v = data[k]
+        if isinstance(v, list):
+            items = [json.dumps(str(x), ensure_ascii=False) for x in v]
+            one_line = f"{k}: [" + ", ".join(items) + "]"
+            lines += [one_line] if len(one_line) <= 100 else [f"{k}:"] + [f"  - {i}" for i in items]
+        else:
+            lines.append(f"{k}: {_quote(str(v))}")
+    return "\n".join(lines + ["---", ""])
+
+
+def _joined(pairs: list[tuple[str, str]]) -> str:
+    """Records, each with its note if it has one: "A, B", or "A: what it changed; B"."""
+    if any(note for _, note in pairs):
+        return "; ".join(f"{link}: {note}" if note else link for link, note in pairs)
+    return ", ".join(link for link, _ in pairs)
+
+
+def _list(v) -> list[str]:
+    if v in (None, ""):
+        return []
+    return [str(x) for x in v] if isinstance(v, list) else [str(v)]
+
+
+# ---- Generated blocks ----------------------------------------------------------------------------------------------
+
+def block_pattern(name: str) -> re.Pattern:
+    return re.compile(r"<!-- BEGIN GENERATED " + re.escape(name) + r"\b[^\n]*-->\n.*?<!-- END GENERATED "
+                      + re.escape(name) + r" -->", re.S)
+
+
+def make_block(name: str, content: str) -> str:
+    body = content.strip("\n")
+    return BEGIN.format(name=name) + "\n" + (body + "\n" if body else "") + END.format(name=name)
+
+
+def replace_block(text: str, name: str, content: str) -> tuple[str, bool]:
+    pat, block = block_pattern(name), make_block(name, content)
+    if pat.search(text):
+        return pat.sub(lambda _: block, text, count=1), True
+    return text, False
+
+
+def strip_blocks(text: str) -> str:
+    return re.sub(r"<!-- BEGIN GENERATED ([a-z-]+)\b[^\n]*-->\n.*?<!-- END GENERATED \1 -->", "", text, flags=re.S)
+
+
+# ---- The model -----------------------------------------------------------------------------------------------------
+
+class Area:
+    def __init__(self, slug: str, page: str, name: str):
+        self.slug, self.page, self.name = slug, page, name
+
+
+class Record:
+    def __init__(self, path: Path):
+        self.path, self.num = path, path.name[:4]
+        self.text = read(path)
+        self.front, self.rest, self.front_errors = parse_front(self.text)
+        self.front_text = self.text[: len(self.text) - len(self.rest)] if self.front is not None else ""
+        f = self.front or {}
+        self.status = str(f.get("status", "") or "")
+        self.own = first_word(self.status)
+        self.date = str(f.get("date", "") or "")
+        self.area = str(f.get("area", "") or "")
+        self.summary = str(f.get("summary", "") or "")
+        self.links: dict[str, list[str]] = {}
+        self.notes: dict[tuple[str, str], str] = {}  # (key, record) -> the note on that link
+        self.bad_links: list[tuple[str, str]] = []
+        for k, _, _ in LINK_KEYS:
+            self.links[k] = []
+            for item in _list(f.get(k)):
+                lm = LINK_ITEM.match(item.strip())
+                if not lm:
+                    self.bad_links.append((k, item))
+                    continue
+                self.links[k].append(lm.group(1))
+                if lm.group(2):
+                    self.notes[(k, lm.group(1))] = lm.group(2).strip()
+        self.enforced = _list(f.get("enforced-by"))
+        m = re.search(r"^# (\d{4})\. (.+)$", self.rest, re.M)
+        self.h1_num, self.title = (m.group(1), m.group(2).strip()) if m else (None, "")
+
+    @property
+    def line(self) -> str:
+        return self.summary or self.title
+
+
+class Plan:
+    def __init__(self, path: Path):
+        self.path = path
+        self.text = read(path)
+        self.front, self.rest, self.front_errors = parse_front(self.text)
+        f = self.front or {}
+        self.status = str(f.get("status", "") or "")
+        self.summary = str(f.get("summary", "") or "")
+        self.records = _list(f.get("records"))
+        m = re.search(r"^# (?:Plan: )?(.+)$", self.rest, re.M)
+        self.title = m.group(1).strip() if m else path.stem
+
+
+class Model:
+    def __init__(self, root: Path):
+        self.root = root
+        self.design = root / "docs" / "design"
+        self.records: dict[str, Record] = {}
+        self.duplicates: dict[str, list[str]] = {}
+        for p in sorted(self.design.glob("[0-9][0-9][0-9][0-9]-*.md")):
+            if p.name.startswith("0000"):
+                continue
+            r = Record(p)
+            if r.num in self.records:
+                self.duplicates.setdefault(r.num, [self.records[r.num].path.name]).append(p.name)
+            else:
+                self.records[r.num] = r
+        self.plans = [Plan(p) for p in sorted(self.design.glob("plan-*.md"))]
+        overview = self.design / "architecture.md"
+        self.overview = read(overview) if overview.exists() else ""
+        self.areas: list[Area] = []
+        for page, slug in re.findall(r"\]\((architecture-([a-z0-9-]+)\.md)\)", self.overview):
+            if slug in [a.slug for a in self.areas]:
+                continue
+            p, name = self.design / page, slug
+            if p.exists():
+                h = re.search(r"^# (?:Architecture: )?(.+)$", read(p), re.M)
+                name = h.group(1).strip() if h else slug
+            self.areas.append(Area(slug, page, name))
+        self.area_by_slug = {a.slug: a for a in self.areas}
+        self.amended_by: dict[str, list[str]] = {n: [] for n in self.records}
+        self.superseded_by: dict[str, list[str]] = {n: [] for n in self.records}
+        for r in self.records.values():
+            if r.own != "Accepted":
+                continue  # a proposal's links take effect when it's accepted
+            for n in r.links["amends"]:
+                if n in self.amended_by and n != r.num:
+                    self.amended_by[n].append(r.num)
+            for n in r.links["supersedes"]:
+                if n in self.superseded_by and n != r.num:
+                    self.superseded_by[n].append(r.num)
+
+    # Derived status
+    def state(self, r: Record) -> str:
+        if r.own == "Rejected":
+            return "rejected"
+        if self.superseded_by.get(r.num):
+            return "superseded"
+        return r.own.lower()
+
+    def link(self, n: str) -> str:
+        return f"[{n}]({self.records[n].path.name})" if n in self.records else n
+
+    def linkify(self, text: str) -> str:
+        """Record numbers written out in a note or status, as links (not inside `code`)."""
+        parts = text.split("`")
+        for i in range(0, len(parts), 2):
+            parts[i] = BARE_ID.sub(lambda m: self.link(m.group(1)) if m.group(1) in self.records else m.group(1),
+                                   parts[i])
+        return "`".join(parts)
+
+    def status_text(self, r: Record, linked: bool, short: bool = False) -> str:
+        """The status as a reader sees it. short leaves out the notes, the record's own and its links' (for the
+        index's tables)."""
+        fmt = self.link if linked else (lambda n: n)
+
+        def items(key: str, sources: list[str]) -> str:
+            pairs = [(fmt(n), "" if short else self.records[n].notes.get((key, r.num), "")) for n in sources]
+            return _joined(pairs)
+
+        if self.state(r) == "superseded":
+            status = "Superseded by " + items("supersedes", self.superseded_by[r.num])
+        else:
+            status = (r.own if short else r.status) or "(no status)"
+            amenders = self.amended_by.get(r.num) if r.own != "Rejected" else []
+            if amenders:
+                note = "amended by " + items("amends", amenders)
+                status = status[:-1] + "; " + note + ")" if status.endswith(")") else f"{status} ({note})"
+        return self.linkify(status) if linked else status
+
+    # Generated parts
+    def record_header(self, r: Record) -> str:
+        lines = [f"- **Status:** {self.status_text(r, True)}", f"- **Date:** {r.date}"]
+        if r.area in self.area_by_slug:
+            a = self.area_by_slug[r.area]
+            lines.append(f"- **Area:** [{a.name}]({a.page})")
+        for key, label, proposed_label in LINK_KEYS:
+            if r.links[key]:
+                name = proposed_label if r.own == "Proposed" else label
+                lines.append(f"- **{name}:** " + ", ".join(
+                    self.link(n) + (f" ({self.linkify(r.notes[(key, n)])})" if (key, n) in r.notes else "")
+                    for n in r.links[key]))
+        plans = [p for p in self.plans if r.num in p.records]
+        if plans:
+            lines.append("- **Plan:** " + ", ".join(f"[{p.title}]({p.path.name})" for p in plans))
+        if r.enforced:
+            lines.append("- **Enforced by:** " + ", ".join(e if e == "review" else f"`{e}`" for e in r.enforced))
+        return "\n".join(lines)
+
+    def table(self, rows: list[Record]) -> str:
+        if not rows:
+            return NONE_YET
+        out = ["| # | Decision | Status |", "|---|---|---|"]
+        for r in rows:
+            line, status = r.line.replace("|", "\\|"), self.status_text(r, False, short=True).replace("|", "\\|")
+            out.append(f"| [{r.num}]({r.path.name}) | {line} | {status} |")
+        return "\n".join(out)
+
+    def index_block(self) -> str:
+        parts = []
+        old = [r for r in self.records.values() if self.state(r) not in IN_EFFECT]
+        for a in self.areas:
+            rows = [r for r in self.records.values() if r.area == a.slug and self.state(r) in IN_EFFECT]
+            parts.append(f"### {a.name}\n\nHow it works: [{a.page}]({a.page}).\n\n{self.table(rows)}\n")
+        loose = [r for r in self.records.values() if r.area not in self.area_by_slug and self.state(r) in IN_EFFECT]
+        if loose:
+            parts.append(f"### No area\n\n{self.table(loose)}\n")
+        parts.append(f"### {LAST_SECTION}\n\n{self.table(old)}\n")
+        return "\n".join(parts)
+
+    def plans_block(self) -> str:
+        parts = []
+        for key, label in PLAN_GROUPS:
+            items = [p for p in self.plans if p.status == key]
+            if key == "on-hold" and not items:
+                continue
+            lines = [f"- {self.plan_line(p)}" for p in items] or ["- None yet."]
+            parts.append(f"{label}:\n\n" + "\n".join(lines) + "\n")
+        return "\n".join(parts)
+
+    def plan_line(self, p: Plan) -> str:
+        line = f"[{p.title}]({p.path.name})"
+        if p.summary:
+            return f"{line}: {p.summary}"
+        if p.records:
+            line += " (records " + _runs([self.link(n) for n in p.records], p.records) + ")"
+        return line
+
+    def area_block(self, a: Area) -> str:
+        rows = [r for r in self.records.values() if r.area == a.slug and self.state(r) in IN_EFFECT]
+        old = [r for r in self.records.values() if r.area == a.slug and self.state(r) not in IN_EFFECT]
+        text = self.table(rows)
+        if old:
+            text += "\n\nSuperseded or rejected: " + ", ".join(self.link(r.num) for r in old) + "."
+        return text
+
+    def synced(self) -> dict[Path, str]:
+        """What sync would write: every file it manages, as it should read."""
+        out: dict[Path, str] = {}
+        for r in self.records.values():
+            if r.front is None or r.h1_num is None:
+                continue
+            rest, found = replace_block(r.rest, "header", self.record_header(r))
+            if not found:
+                m = re.search(r"^# \d{4}\. .*$", rest, re.M)
+                block = make_block("header", self.record_header(r))
+                rest = rest[: m.end()] + "\n\n" + block + "\n\n" + rest[m.end():].lstrip("\n")
+            out[r.path] = r.front_text + rest
+        readme = self.design / "README.md"
+        if readme.exists():
+            text = read(readme)
+            text, _ = replace_block(text, "plans", self.plans_block())
+            text, _ = replace_block(text, "index", self.index_block())
+            out[readme] = text
+        for a in self.areas:
+            p = self.design / a.page
+            if p.exists():
+                text = read(p)
+                new, found = replace_block(text, "records", self.area_block(a))
+                if not found:
+                    new = text.rstrip("\n") + "\n\n## Records\n\n" + make_block("records", self.area_block(a)) + "\n"
+                out[p] = new
+        return out
+
+
+def _runs(links: list[str], nums: list[str]) -> str:
+    """0101, 0102, 0103 → 0101–0103, keeping each end a link."""
+    out, i = [], 0
+    while i < len(nums):
+        j = i
+        while (j + 1 < len(nums) and nums[j].isdigit() and nums[j + 1].isdigit()
+               and int(nums[j + 1]) == int(nums[j]) + 1):
+            j += 1
+        if j - i >= 2:
+            out.append(f"{links[i]}–{links[j]}")
+        else:
+            out.extend(links[i: j + 1])
+        i = j + 1
+    return ", ".join(out)
+
+
+# ---- check ---------------------------------------------------------------------------------------------------------
+
+def _resolve(root: Path, ref: str) -> str | None:
+    """None when a test, check or hook named by enforced-by or a rule exists; otherwise what's missing."""
+    if ref.strip().lower() == "review":
+        return None
+    path, *names = ref.split("::")
+    p = root / path
+    if not p.is_file():
+        return f"{path} doesn't exist"
+    text = p.read_text(encoding="utf-8", errors="ignore")
+    for name in names:
+        if not re.search(r"\b" + re.escape(name) + r"\b", text):
+            return f"{path} has no {name}"
+    return None
+
+
+def _rules(text: str) -> list[str] | None:
+    m = RULES_HEADING.search(text)
+    if not m:
+        return None
+    rest = text[m.end():]
+    nxt = re.search(r"^## ", rest, re.M)
+    section = no_comments(rest[: nxt.start()] if nxt else rest)
+    bullets: list[str] = []
+    for line in section.split("\n"):
+        if line.startswith("- "):
+            bullets.append(line)
+        elif bullets and line.startswith((" ", "\t")) and line.strip():
+            bullets[-1] += " " + line.strip()
+    return bullets
+
+
+def tracked_files(root: Path) -> list[Path] | None:
+    res = git(root, "ls-files", "-z")
+    if res.returncode:
+        return None
+    return [root / f for f in res.stdout.split("\0") if f]
+
+
+def check(root: Path) -> tuple[list[str], list[str]]:
+    """The problems (errors fail the check) and warnings, for the project at root."""
+    root = Path(root)
+    m = Model(root)
+    d, E, W = m.design, [], []
+    for name in ("README.md", "architecture.md"):
+        if not (d / name).exists():
+            return [f"docs/design/{name} is missing"], []
+    today = datetime.date.today().isoformat()
+
+    # Areas: linked from the overview, linking back, each with its rules.
+    if not m.areas:
+        E.append("architecture.md links no area pages (architecture-<area>.md)")
+    linked = {a.page for a in m.areas}
+    for p in sorted(d.glob("architecture-*.md")):
+        if p.name not in linked:
+            E.append(f"{p.name} isn't linked from architecture.md")
+    for a in m.areas:
+        p = d / a.page
+        if not p.exists():
+            E.append(f"architecture.md links {a.page}, which doesn't exist")
+            continue
+        text = read(p)
+        if "](architecture.md)" not in text:
+            E.append(f"{a.page} doesn't link back to architecture.md")
+        bullets = _rules(text)
+        if bullets is None:
+            E.append(f"{a.page} has no '## Rules today' section")
+        for b in bullets or []:
+            if b.strip() == f"- {NONE_YET}":
+                continue
+            short = b[2:62] + ("…" if len(b) > 62 else "")
+            cited = RECORD_LINK.findall(b)
+            if not cited:
+                E.append(f"{a.page}: a rule cites no record: {short}")
+            for n, _ in cited:
+                if n not in m.records:
+                    E.append(f"{a.page}: a rule cites {n}, which doesn't exist: {short}")
+                elif m.state(m.records[n]) not in IN_EFFECT:
+                    E.append(f"{a.page}: a rule cites {n}, which is {m.status_text(m.records[n], False, True)}: "
+                             f"cite the record in effect: {short}")
+            for part in re.findall(r"\bTests?:(.*)", b):
+                for ref in re.findall(r"`([^`]+)`", part):
+                    missing = _resolve(root, ref)
+                    if missing:
+                        E.append(f"{a.page}: a rule's test is missing ({missing}): {short}")
+        if words(strip_blocks(text)) > PAGE_WORDS:
+            W.append(f"{a.page} is {words(strip_blocks(text))} words: consider splitting the area")
+    if words(m.overview) > PAGE_WORDS:
+        W.append(f"architecture.md is {words(m.overview)} words: the overview should stay short")
+
+    # Numbers: two files of a kind never share one.
+    for kind, (pattern, width) in NUMBERED.items():
+        seen: dict[str, list[str]] = {}
+        for p in sorted(root.glob(pattern)):
+            n = p.name[:width]
+            if n.isdigit() and int(n):
+                seen.setdefault(n, []).append(p.name)
+        for n, names in sorted(seen.items()):
+            if len(names) > 1:
+                E.append(f"{len(names)} {kind} share the number {n}: {', '.join(names)}. Keep one and move the "
+                         f"others: `python3 scripts/design_docs.py renumber <file>`" if kind == "records" else
+                         f"{len(names)} {kind} share the number {n}: {', '.join(names)}")
+
+    # Records.
+    for n, r in m.records.items():
+        where = r.path.name
+        if r.front is None:
+            E.append(f"{where} has no front matter (`python3 scripts/design_docs.py adopt` moves an old record)")
+            continue
+        E += [f"{where}: {e}" for e in r.front_errors]
+        for key in r.front:
+            if key not in RECORD_KEYS:
+                E.append(f"{where}: unknown front matter key {key!r} (known: {', '.join(RECORD_KEYS)})")
+        if r.h1_num != n:
+            E.append(f"{where} doesn't have a '# {n}. ' title line")
+        if r.own not in OWN_STATUSES:
+            if r.own == "Superseded":
+                E.append(f"{where}: 'Superseded' is worked out from the record that supersedes it. Set this one's "
+                         "status back to Accepted, and list it under supersedes in the new record")
+            else:
+                E.append(f"{where}: status {r.status!r} must start with {', '.join(OWN_STATUSES)}")
+        if ": " in r.status:
+            E.append(f"{where}: put the status's note in brackets, without a colon: {r.status!r}")
+        if not DATE.match(r.date):
+            E.append(f"{where}: date {r.date!r} isn't YYYY-MM-DD")
+        if r.area not in m.area_by_slug:
+            E.append(f"{where}: area {r.area!r} isn't one of {', '.join(a.slug for a in m.areas)}")
+        for key, item in r.bad_links:
+            E.append(f"{where}: {key} lists {item!r}: write a record number, with any note in brackets, like "
+                     '"0004 (the retry limit)"')
+        for key, _, _ in LINK_KEYS:
+            for t in r.links[key]:
+                if t == n:
+                    E.append(f"{where}: {key} lists the record itself")
+                elif t not in m.records and t not in m.duplicates:
+                    E.append(f"{where}: {key} lists {t}, which doesn't exist")
+                elif key in ("amends", "supersedes") and t in m.records and m.records[t].own == "Rejected":
+                    E.append(f"{where}: {key} lists {t}, which was rejected")
+            if key == "supersedes":
+                for t in r.links[key]:
+                    if t in m.records and n in m.records[t].links["supersedes"]:
+                        E.append(f"{where} and {m.records[t].path.name} supersede each other")
+        strict = r.date >= STRICT_FROM
+        if r.summary and len(r.summary) > TITLE_MAX:
+            E.append(f"{where}: its summary is {len(r.summary)} characters (at most {TITLE_MAX})")
+        if strict and len(r.title) > TITLE_MAX:
+            E.append(f"{where}: its title is {len(r.title)} characters (at most {TITLE_MAX})")
+        if strict and r.own in ("Proposed", "Accepted"):
+            body = no_comments(strip_blocks(r.rest))
+            kept = re.split(r"^## (?=The owner's calls|As built)", body, flags=re.M)[0]
+            count = words(kept)
+            if count > MAX_WORDS:
+                E.append(f"{where} is {count} words (at most {MAX_WORDS}): state the decision, and move the research "
+                         "to the plan or a linked notes file")
+        if strict and r.own == "Accepted" and not r.enforced:
+            E.append(f"{where}: name what enforces it in enforced-by: a test, a check, a hook, or \"review\"")
+        for ref in r.enforced:
+            missing = _resolve(root, ref)
+            if missing:
+                E.append(f"{where}: enforced-by names {ref!r}, but {missing}")
+        if r.date > today:
+            W.append(f"{where} is dated {r.date}, after today")
+
+    # Plans.
+    for p in m.plans:
+        if p.front is None:
+            E.append(f"{p.path.name} has no front matter (status, date, records)")
+            continue
+        E += [f"{p.path.name}: {e}" for e in p.front_errors]
+        for key in p.front:
+            if key not in PLAN_KEYS:
+                E.append(f"{p.path.name}: unknown front matter key {key!r} (known: {', '.join(PLAN_KEYS)})")
+        if p.status not in PLAN_STATUSES:
+            E.append(f"{p.path.name}: status {p.status!r} isn't one of {', '.join(PLAN_STATUSES)}")
+        for t in p.records:
+            if t not in m.records:
+                E.append(f"{p.path.name}: records lists {t}, which doesn't exist")
+
+    # The generated parts are current.
+    readme = read(d / "README.md")
+    for name in ("plans", "index"):
+        if not block_pattern(name).search(readme):
+            E.append(f"README.md has no generated {name} block: add the lines "
+                     f"'{BEGIN.format(name=name)}' and '{END.format(name=name)}' where it goes, then run sync")
+    for path, text in m.synced().items():
+        if read(path) != text:
+            E.append(f"{path.relative_to(root)} is out of date: run `python3 scripts/design_docs.py sync`")
+
+    # Links between the docs resolve.
+    for p in sorted(d.glob("*.md")):
+        for target in DOC_LINK.findall(no_comments(read(p))):
+            if re.match(r"^[a-z][a-z0-9+.-]*:", target, re.I) or target.startswith("#"):
+                continue
+            path = target.split("#", 1)[0]
+            if path and not (p.parent / path).exists():
+                E.append(f"{p.name} links {target}, which doesn't exist")
+
+    # Code cites records that exist; citing a superseded one is worth a look.
+    files = tracked_files(root)
+    if files is not None:
+        cites: dict[str, list[str]] = {}
+        for f in files:
+            rel = f.relative_to(root).as_posix()
+            if rel.startswith(SKIP_CITATIONS_IN) or not f.is_file() or f.stat().st_size > 2_000_000:
+                continue
+            data = f.read_bytes()
+            if b"\0" in data[:4096]:
+                continue
+            for i, line in enumerate(data.decode("utf-8", "ignore").split("\n"), 1):
+                for c in CITATION.findall(line):
+                    cites.setdefault(c, []).append(f"{rel}:{i}")
+        for c, places in sorted(cites.items()):
+            more = f" and {len(places) - 3} more" if len(places) > 3 else ""
+            if c not in m.records and c not in m.duplicates:
+                E.append(f"ADR {c} is cited but doesn't exist: {', '.join(places[:3])}{more}")
+            elif c in m.records and m.state(m.records[c]) not in IN_EFFECT:
+                W.append(f"ADR {c} ({m.status_text(m.records[c], False, True)}) is cited in "
+                         f"{', '.join(places[:3])}{more}")
+    return E, W
+
+
+# ---- Claiming numbers ----------------------------------------------------------------------------------------------
+
+def reserve(root: Path, kind: str = "records", remote: str | None = None) -> str:
+    """Claim the next free number of a kind, atomically, and return it."""
+    if kind not in NUMBERED:
+        sys.exit(f"no kind {kind!r}: add it to NUMBERED in scripts/design_docs.py")
+    pattern, width = NUMBERED[kind]
+    if git(root, "rev-parse", "--git-dir").returncode:
+        sys.exit("claiming a number needs git: run it inside the project's repository")
+    prefix = f"refs/design-docs/{kind}/"
+    if remote:
+        git(root, "fetch", "--quiet", remote, f"+{prefix}*:{prefix}*")  # nothing to fetch yet is fine
+    taken = {int(p.name[:width]) for p in root.glob(pattern) if p.name[:width].isdigit()}
+    refs = git(root, "for-each-ref", "--format=%(refname)", prefix).stdout.split()
+    taken |= {int(r[len(prefix):]) for r in refs if r[len(prefix):].isdigit()}
+    tree = git(root, "mktree", stdin="").stdout.strip()
+    n = max(taken, default=0) + 1
+    for _ in range(200):
+        num, ref = str(n).zfill(width), f"{prefix}{str(n).zfill(width)}"
+        # A commit of its own, so that two claims never point at the same object.
+        commit = git(root, "-c", "user.name=design-docs", "-c", "user.email=design-docs@localhost", "commit-tree",
+                     tree, "-m", f"claims {kind} {num} ({uuid.uuid4()})").stdout.strip()
+        if git(root, "update-ref", ref, commit, "").returncode == 0:  # "" = the ref must not exist yet
+            if not remote:
+                return num
+            pushed = git(root, "push", "--quiet", f"--force-with-lease={ref}:", remote, f"{ref}:{ref}")
+            if pushed.returncode == 0:
+                return num
+            git(root, "update-ref", "-d", ref)
+            if "stale info" not in pushed.stderr and "rejected" not in pushed.stderr:
+                sys.exit(f"couldn't claim {kind} {num} on {remote}: {pushed.stderr.strip()}")
+            git(root, "fetch", "--quiet", remote, f"+{prefix}*:{prefix}*")
+        n += 1
+    sys.exit(f"couldn't claim a {kind} number")
+
+
+# ---- Commands ------------------------------------------------------------------------------------------------------
+
+def sync(root: Path) -> list[str]:
+    changed = []
+    for path, text in Model(root).synced().items():
+        if read(path) != text:
+            write(path, text)
+            changed.append(str(path.relative_to(root)))
+    return changed
+
+
+def new(root: Path, title: str, area: str, remote: str | None) -> Path:
+    m = Model(root)
+    if area not in m.area_by_slug:
+        sys.exit(f"no area {area!r}; the areas are: {', '.join(m.area_by_slug) or 'none'}")
+    template = m.design / "templates" / "decision.md"
+    if not template.exists():
+        sys.exit(f"{template.relative_to(root)} is missing")
+    if len(title) > TITLE_MAX:
+        print(f"note: the title is {len(title)} characters; the check wants {TITLE_MAX} at most")
+    num = reserve(root, "records", remote)
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:60].rstrip("-") or "decision"
+    path = m.design / f"{num}-{slug}.md"
+    text = read(template).replace("# NNNN. The decision, stated as a sentence", f"# {num}. {title}", 1)
+    text = re.sub(r"^date: .*$", f"date: {datetime.date.today().isoformat()}", text, count=1, flags=re.M)
+    text = re.sub(r"^area: .*$", f"area: {area}", text, count=1, flags=re.M)
+    write(path, text)
+    sync(root)
+    return path
+
+
+def renumber(root: Path, file: str, remote: str | None) -> None:
+    p = Path(file)
+    p = (p if p.is_absolute() else Path.cwd() / p).resolve()
+    if not re.match(r"^\d{4}-.+\.md$", p.name) or not p.is_file():
+        sys.exit(f"{file} isn't a record (docs/design/NNNN-title.md)")
+    old = p.name[:4]
+    num = reserve(root, "records", remote)
+    target = p.with_name(f"{num}-{p.name[5:]}")
+    write(target, re.sub(rf"^# {old}\. ", f"# {num}. ", read(p), count=1, flags=re.M))
+    p.unlink()
+    design = root / "docs" / "design"
+    relinked = []
+    for f in sorted(design.glob("*.md")):
+        text = read(f)
+        if p.name in text:
+            write(f, text.replace(p.name, target.name))
+            relinked.append(f.name)
+    mentions = []
+    files = set(tracked_files(root) or []) | set(design.glob("*.md"))
+    for f in sorted(files):
+        if f == target or not f.is_file() or f.stat().st_size > 2_000_000:
+            continue
+        for i, line in enumerate(f.read_text(encoding="utf-8", errors="ignore").split("\n"), 1):
+            unlinked = re.sub(r"\[\d{4}\]\(\d{4}-[^)]*\)", "", line)  # a link names its file, so it's never ambiguous
+            if re.search(rf"(?<![\w-]){old}(?![\w-])", unlinked):
+                mentions.append(f"{f.relative_to(root)}:{i}")
+    sync(root)
+    print(f"{p.name} is now {target.name}.")
+    if relinked:
+        print("Links to it were updated in: " + ", ".join(relinked))
+    if mentions:
+        print(f"These lines mention {old}, which can mean either record; change the ones that mean this one to {num}:")
+        for line in mentions[:40]:
+            print(f"  {line}")
+        if len(mentions) > 40:
+            print(f"  … and {len(mentions) - 40} more")
+
+
+# ---- adopt: from header bullets and a hand-kept index to front matter and generated parts --------------------------
+
+def _unlink(text: str) -> str:
+    return re.sub(r"\[(\d{4})\]\([^)]*\)", r"\1", text)
+
+
+def _outside_brackets(text: str) -> str:
+    out, depth = [], 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
+def _ids(text: str) -> list[str]:
+    """The record numbers a header line names, leaving out any its notes in brackets mention."""
+    return list(dict.fromkeys(re.findall(r"(?<![\w/.-])(0\d{3})(?![\w-])", _outside_brackets(_unlink(text)))))
+
+
+def _top_level(text: str, sep: str = ";") -> tuple[list[str], int | None]:
+    """text split at each sep outside brackets, up to the bracket that closes a group text started inside (if
+    any), and where that was."""
+    parts, depth, start = [], 0, 0
+    for i, ch in enumerate(text):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            if depth == 0:
+                return parts + [text[start:i]], i
+            depth -= 1
+        elif ch == sep and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+    return parts + [text[start:]], None
+
+
+def _group_end(text: str, j: int) -> int:
+    """Where the bracketed group that starts at text[j] ends."""
+    depth = 0
+    for k in range(j, len(text)):
+        depth += (text[k] == "(") - (text[k] == ")")
+        if depth == 0:
+            return k + 1
+    return len(text)
+
+
+def _links_in(text: str) -> list[tuple[str, str]]:
+    """The records an old header line names, each with the note right after it: "[0034](...) (what it changed)"
+    or "[0100](...): what it changed". Numbers inside a note aren't links of their own."""
+    out, i = [], 0
+    token = re.compile(r"\[(\d{4})\]\([^)]*\)|(?<![\w/.-])(0\d{3})(?![\w-])")
+    while i < len(text):
+        m = token.match(text, i)
+        if not m:
+            i = _group_end(text, i) if text[i] == "(" else i + 1
+            continue
+        n, j = m.group(1) or m.group(2), m.end()
+        while j < len(text) and text[j] == " ":
+            j += 1
+        note = ""
+        if text[j:j + 1] == "(":
+            k = _group_end(text, j)
+            note, j = text[j + 1:k - 1], k
+        elif text[j:j + 1] == ":":
+            parts, _ = _top_level(text[j + 1:])
+            note = parts[0]
+            j += 1 + len(parts[0])
+        out.append((n, " ".join(_unlink(note).split())))
+        i = j
+    return out
+
+
+def _part_before(before: str) -> str:
+    """What an old status says was amended: '"opt-in" import' in 'Accepted; "opt-in" import amended by 0016'."""
+    piece = re.split(r"[;(]", before)[-1]
+    piece = re.sub(r"^\s*(Accepted|Proposed|Rejected|Superseded)\b[;,.]?", "", piece).strip(" ,;")
+    return "" if not piece or len(piece) > 80 or re.search(r"[.:]\s", piece) else piece
+
+
+def _mentions_after(phrase: str, text: str) -> list[tuple[str, str]]:
+    """The records listed right after each "Superseded by" or "amended by" in an old status, with what it says
+    about each: "0016, 0125 and 0133", "0100: a note; 0103: a note", or "the floor amended by 0016 (a note); 0125".
+    The list ends at the first part that isn't just numbers and a note: "Superseded by 0164 on 2026-12-12. It was
+    Accepted (amended by 0042; 0044)" names only 0164."""
+    t, found = _unlink(text), {}
+    for m in re.finditer(re.escape(phrase), t, re.I):
+        part = _part_before(t[:m.start()])
+        for segment in _top_level(t[m.end():])[0]:
+            run = re.match(r"\s*(0\d{3}(?:\s*(?:, and|,|and)\s*0\d{3})*)", segment)
+            if not run:
+                break
+            ids = re.findall(r"0\d{3}", run.group(1))
+            rest = segment[run.end():].strip()
+            note = ""
+            if rest[:1] == ":":
+                note = rest[1:].strip()
+            elif rest[:1] == "(":
+                note = rest[1:_group_end(rest, 0) - 1].strip()
+            for x in ids:
+                said = " — ".join(p for p in (part, note if x == ids[-1] else "") if p)
+                found[x] = found.get(x) or " ".join(said.split())
+            part = ""
+            if rest and not (rest[0] in ":(" and not re.search(r"\.\s+[A-Z]|superseded by|amended by", rest, re.I)):
+                break
+    return list(found.items())
+
+
+def _drop_title(summary: str, title: str) -> str:
+    """An old Plans line often restated the plan's title before saying where it stands. The list shows the title
+    already, so keep only the rest."""
+    def norm(s: str) -> str:
+        s = re.sub(r"\([^)]*\)", "", _unlink(s)).lower()
+        return " ".join(re.sub(r"[^a-z0-9 ]", " ", s).split())
+    m = re.search(r"\.\s+(?=[A-Z])", summary)
+    first = summary[: m.start()] if m else summary
+    if title and difflib.SequenceMatcher(None, norm(first), norm(title)).ratio() >= 0.75:
+        return summary[m.end():].strip() if m else ""
+    return summary
+
+
+def _section(text: str, heading: str) -> tuple[int, int] | None:
+    m = re.search(rf"^## {re.escape(heading)}[ \t]*$", text, re.M)
+    if not m:
+        return None
+    nxt = re.search(r"^## ", text[m.end():], re.M)
+    return m.end(), (m.end() + nxt.start()) if nxt else len(text)
+
+
+def _own_status(v1: str) -> str:
+    """The record's own status from an old status line. "Superseded" and "amended by" are worked out now, so a
+    status that names its amendments keeps only its first word."""
+    v = _unlink(v1).strip()
+    word = first_word(v)
+    if word == "Superseded":
+        return "Accepted"
+    if "amended by" in v.lower():
+        return word
+    note = v[v.find(word) + len(word):].strip()
+    colon = note.startswith(":")
+    note = note.lstrip(":;, ").strip().replace(": ", " — ")
+    return f"{word} — {note}" if note and colon else (f"{word} {note}" if note else word)
+
+
+def adopt(root: Path) -> None:
+    d = root / "docs" / "design"
+    readme_path = d / "README.md"
+    readme = read(readme_path)
+    today = datetime.date.today().isoformat()
+    report: list[str] = []
+
+    # The old index: which section (and so which area page) each record sits under, its title and status.
+    rows: dict[str, dict] = {}
+    section_area: dict[str, str] = {}
+    span = _section(readme, "Index")
+    current = None
+    for line in (readme[span[0]:span[1]] if span else "").split("\n"):
+        if line.startswith("### "):
+            current = line[4:].strip()
+            continue
+        how = re.search(r"How it works: \[[^\]]*\]\(architecture-([a-z0-9-]+)\.md\)", line)
+        if how and current:
+            section_area[current] = how.group(1)
+        row = re.match(r"^\| \[(\d{4})\]\([^)]*\) \| (.+?) \| (.+) \|$", line)
+        if row:
+            rows[row.group(1)] = {"section": current, "title": row.group(2).strip(), "status": row.group(3).strip()}
+
+    numbers: dict[str, list[str]] = {}
+    for p in d.glob("[0-9][0-9][0-9][0-9]-*.md"):
+        numbers.setdefault(p.name[:4], []).append(p.name)
+    clashes = {n: names for n, names in numbers.items() if len(names) > 1 and n != "0000"}
+    if clashes:
+        sys.exit("records share a number; renumber them before adopting: "
+                 + "; ".join(", ".join(sorted(v)) for v in clashes.values()))
+
+    # Each old record: its title line, its header bullets (some run on to indented lines) and the rest.
+    old: dict[str, dict] = {}
+    for p in sorted(d.glob("[0-9][0-9][0-9][0-9]-*.md")):
+        if p.name.startswith("0000"):
+            continue
+        text = read(p)
+        if text.startswith("---\n"):
+            continue
+        lines = text.split("\n")
+        if not re.match(r"# \d{4}\. ", lines[0]):
+            report.append(f"{p.name}: no '# NNNN. ' title line, so it was left as it is")
+            continue
+        i, header, key = 1, {}, None
+        while i < len(lines) and not lines[i].strip():
+            i += 1
+        while i < len(lines):
+            hm = re.match(r"- \*\*([^*:]+):?\*\*:? ?(.*)$", lines[i])
+            if hm:
+                key = hm.group(1).strip()
+                header[key] = hm.group(2)
+            elif key and lines[i].startswith((" ", "\t")) and lines[i].strip():
+                cont = lines[i].strip()
+                header[key] += ("; " + cont[2:]) if cont.startswith("- ") else (" " + cont)
+            else:
+                break
+            i += 1
+        while i < len(lines) and not lines[i].strip():
+            i += 1
+        if i < len(lines) and lines[i].startswith("<!-- Keep Status and Date"):
+            i += 1
+        old[p.name[:4]] = {"path": p, "h1": lines[0], "title": lines[0][7:].strip(), "header": header,
+                           "body": "\n".join(lines[i:]).lstrip("\n")}
+
+    # Forward links from each record's own header; back-links in statuses become forward links on the other end.
+    keymap = {"builds on": "builds-on", "amends": "amends", "will amend": "amends", "supersedes": "supersedes",
+              "will supersede": "supersedes", "status": None, "date": None, "plan": None, "area": None}
+    fwd = {n: {"builds-on": [], "amends": [], "supersedes": [], "related": []} for n in old}
+    notes: dict[tuple[str, str, str], str] = {}  # (newer, key, older) -> what the newer one changed
+    for n, o in old.items():
+        for k, v in o["header"].items():
+            target = keymap.get(k.lower(), "related")
+            if not target:
+                continue
+            for x, note in _links_in(v):
+                if x == n:
+                    continue
+                if x not in fwd[n][target]:
+                    fwd[n][target].append(x)
+                if note and not notes.get((n, target, x)):
+                    notes[(n, target, x)] = note
+    statuses = {n: (o["header"].get("Status", ""), rows.get(n, {}).get("status", "")) for n, o in old.items()}
+
+    def mentions(n: str, phrase: str) -> list[tuple[str, str]]:
+        found: dict[str, str] = {}
+        for s in statuses[n]:
+            for x, note in _mentions_after(phrase, s):
+                found[x] = found.get(x) or note
+        return list(found.items())
+
+    superseded_by = {n: [x for x, _ in mentions(n, "Superseded by")] for n in old}
+    partial = []
+    for n, o in old.items():
+        # "Supersedes" where the older record doesn't name this one as its successor replaced only a part of it.
+        if first_word(_own_status(o["header"].get("Status", ""))) == "Accepted":
+            for t in list(fwd[n]["supersedes"]):
+                if t in old and n not in superseded_by[t]:
+                    fwd[n]["supersedes"].remove(t)
+                    if t not in fwd[n]["amends"]:
+                        fwd[n]["amends"].append(t)
+                    moved = notes.pop((n, "supersedes", t), "")
+                    if moved and not notes.get((n, "amends", t)):
+                        notes[(n, "amends", t)] = moved
+                    partial.append(f"{n}→{t}")
+    if partial:
+        report.append(f"{len(partial)} 'Supersedes' lines became amends, because the older record stayed in effect: "
+                      + ", ".join(partial))
+    added = from_status = 0
+    for n in old:
+        for key, phrase in (("supersedes", "Superseded by"), ("amends", "amended by")):
+            for x, note in mentions(n, phrase):
+                if x not in fwd or x == n:
+                    continue
+                if n not in fwd[x][key]:
+                    fwd[x][key].append(n)
+                    added += 1
+                if note and not notes.get((x, key, n)):
+                    notes[(x, key, n)] = note
+                    from_status += 1
+    if added:
+        report.append(f"{added} links that only the older record's status or index row named were added to the "
+                      "newer record's front matter")
+    report.append(f"{len(notes)} links keep a note on what they changed ({from_status} of the notes from the older "
+                  "record's status)")
+
+    # Areas: from the index section. A superseded record takes its successor's area; a rejected one, the area of
+    # a record its status or header names.
+    area_of = {n: section_area.get(rows.get(n, {}).get("section") or "") for n in old}
+    for _ in range(10):
+        for n in old:
+            if area_of[n]:
+                continue
+            near = [x for x in old if n in fwd[x]["supersedes"]]
+            near += re.findall(r"(?<![\w/.-])(0\d{3})(?![\w-])", _unlink(" ".join(statuses[n])))
+            near += [x for k in ("builds-on", "amends", "related") for x in fwd[n][k]]
+            for x in near:
+                if x in old and x != n and area_of.get(x):
+                    area_of[n] = area_of[x]
+                    break
+    m = Model(root)
+    fallback = m.areas[-1].slug if m.areas else ""
+    unplaced = [n for n in old if not area_of[n]]
+    for n in unplaced:
+        area_of[n] = fallback
+    if unplaced:
+        report.append(f"no area could be worked out for {', '.join(unplaced)}; they were put under {fallback!r}: "
+                      "check them")
+
+    odd, summaries = [], 0
+    for n, o in old.items():
+        status = _own_status(o["header"].get("Status", "Accepted"))
+        if first_word(status) not in OWN_STATUSES:
+            odd.append(f"{n} ({status})")
+        date = re.search(r"\d{4}-\d{2}-\d{2}", o["header"].get("Date", ""))
+        front = {"status": status, "date": date.group(0) if date else today, "area": area_of[n]}
+        title = rows.get(n, {}).get("title", "")
+        if title and title != o["title"]:
+            front["summary"] = title
+            summaries += 1
+        for k in ("builds-on", "amends", "supersedes", "related"):
+            front[k] = [x + (f" ({notes[(n, k, x)]})" if notes.get((n, k, x)) else "") for x in sorted(fwd[n][k])]
+        write(o["path"], dump_front(front, RECORD_KEYS) + "\n" + o["h1"] + "\n\n" + o["body"])
+    report.append(f"{len(old)} records moved to front matter; {summaries} keep their index line as a summary")
+    if odd:
+        report.append("statuses that aren't Proposed, Accepted or Rejected, to set by hand: " + ", ".join(odd))
+
+    # Plans: their group in the old Plans section becomes their status.
+    groups = {"open": "open", "proposed, not started": "proposed", "proposed": "proposed", "on hold": "on-hold",
+              "finished": "finished"}
+    plan_info, group = {}, None
+    span = _section(readme, "Plans")
+    for line in (readme[span[0]:span[1]] if span else "").split("\n"):
+        label = line.strip().rstrip(":").lower()
+        if line.strip().endswith(":") and not line.startswith("-") and label in groups:
+            group = groups[label]
+            continue
+        pm = re.match(r"- \[[^\]]*\]\((plan-[^)]+\.md)\):? ?(.*)$", line)
+        if pm and group:
+            plan_info[pm.group(1)] = {"status": group, "summary": pm.group(2).strip()}
+    for p in sorted(d.glob("plan-*.md")):
+        text = read(p)
+        if text.startswith("---\n"):
+            continue
+        info = plan_info.get(p.name)
+        if not info:
+            report.append(f"{p.name} wasn't listed under Plans; it's marked proposed")
+            info = {"status": "proposed", "summary": ""}
+        h1 = re.search(r"^# (?:Plan: )?(.+)$", text, re.M)
+        info["summary"] = _drop_title(info["summary"], h1.group(1) if h1 else "")
+        recs = re.search(r"^- \*\*Records?:\*\*(.*(?:\n[ \t]+.*)*)", text, re.M)
+        ids = _ids(recs.group(1)) if recs else _ids(info["summary"])
+        date = re.search(r"^- \*\*Date:\*\* *(\d{4}-\d{2}-\d{2})", text, re.M)
+        front = {"status": info["status"], "date": date.group(1) if date else today, "summary": info["summary"],
+                 "records": [x for x in ids if x in old or x in m.records]}
+        write(p, dump_front(front, PLAN_KEYS) + "\n" + text)
+
+    # README: the plans and the index become generated blocks; the text around them stays.
+    for heading, name, keep_intro in (("Plans", "plans", False), ("Index", "index", True)):
+        span = _section(readme, heading)
+        if not span:
+            report.append(f"README.md has no '## {heading}' section: add the {name} block by hand")
+            continue
+        body = readme[span[0]:span[1]]
+        intro = ""
+        if keep_intro:
+            k = re.search(r"^### ", body, re.M)
+            intro = (body[: k.start()] if k else body).strip("\n")
+        new_body = "\n\n" + (intro + "\n\n" if intro else "") + make_block(name, "") + "\n\n"
+        readme = readme[: span[0]] + new_body + readme[span[1]:]
+    write(readme_path, readme)
+
+    # Area pages get a Rules today section; sync adds their list of records.
+    for a in m.areas:
+        p = d / a.page
+        if not p.exists():
+            continue
+        text = read(p)
+        if RULES_HEADING.search(text):
+            continue
+        h = re.search(r"^## ", text, re.M)
+        rules = ("## Rules today\n\n<!-- One line per rule this area keeps now, citing the record that explains it "
+                 "and the test that pins it. -->\n\n- " + NONE_YET + "\n\n")
+        text = text[: h.start()] + rules + text[h.start():] if h else text.rstrip("\n") + "\n\n" + rules
+        write(p, text)
+
+    # Records written before today keep their length and needn't name what enforces them.
+    script = root / "scripts" / "design_docs.py"
+    if script.exists():
+        s = read(script)
+        s2 = re.sub(r'^STRICT_FROM = "[^"]*"', f'STRICT_FROM = "{today}"', s, count=1, flags=re.M)
+        if s2 != s:
+            write(script, s2)
+            report.append(f"scripts/design_docs.py: STRICT_FROM is {today}, so the length, title and enforced-by "
+                          "rules apply to records from today")
+
+    changed = sync(root)
+    report.append(f"sync rewrote {len(changed)} files")
+    print("\n".join(f"- {line}" for line in report))
+    print("Still by hand: the README's and CLAUDE.md's rules (see design-docs-as-code), and each area's Rules today.")
+
+
+# ---- Command line --------------------------------------------------------------------------------------------------
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent,
+                    help="the project (default: the folder above scripts/)")
+    sub = ap.add_subparsers(dest="cmd")
+    sub.add_parser("check")
+    sub.add_parser("sync")
+    sub.add_parser("adopt")
+    for name in ("new", "reserve", "renumber"):
+        p = sub.add_parser(name)
+        if name == "new":
+            p.add_argument("title")
+            p.add_argument("--area", required=True)
+        elif name == "reserve":
+            p.add_argument("kind", nargs="?", default="records")
+        else:
+            p.add_argument("file")
+        p.add_argument("--remote", default=RESERVE_REMOTE, help="also claim the number on this git remote")
+        p.add_argument("--local", action="store_true", help="claim it in this clone only")
+    args = ap.parse_args(argv)
+    root = args.root.resolve()
+    remote = None if getattr(args, "local", False) else getattr(args, "remote", None)
+    if not (root / "docs" / "design").is_dir():
+        print(f"no design docs at {root / 'docs' / 'design'}")
+        return 1
+    if args.cmd == "sync":
+        changed = sync(root)
+        print("\n".join(f"updated {c}" for c in changed) or "everything generated was already current")
+        return 0
+    if args.cmd == "new":
+        print(new(root, args.title, args.area, remote).relative_to(root))
+        return 0
+    if args.cmd == "reserve":
+        print(reserve(root, args.kind, remote))
+        return 0
+    if args.cmd == "renumber":
+        renumber(root, args.file, remote)
+        return 0
+    if args.cmd == "adopt":
+        adopt(root)
+        return 0
+    errors, warnings = check(root)
+    for w in warnings:
+        print(f"warning: {w}")
+    for e in errors:
+        print(f"error: {e}")
+    if errors:
+        print(f"{len(errors)} problem(s) in {root / 'docs' / 'design'}")
+        return 1
+    m = Model(root)
+    print(f"design docs OK: {len(m.records)} records, {len(m.areas)} areas, {len(m.plans)} plans")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

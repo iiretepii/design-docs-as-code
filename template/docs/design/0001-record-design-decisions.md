@@ -1,32 +1,37 @@
-# 0001. Record design decisions in the repo: numbered records, an overview with a page per area, an index by area, and plans for big changes
+---
+status: Accepted
+date: {{DATE}}
+area: {{LAST_AREA}}
+enforced-by: ["scripts/design_docs.py"]
+---
 
-- **Status:** Accepted
-- **Date:** {{DATE}}
+# 0001. Keep the design in the repo: area pages state today's rules, records say why, a script generates and checks the rest
+
+In the context of {{PROJECT}}, built by people and AI agents who weren't there when each choice was made, facing settled questions reopened and choices undone by accident, we decided to keep area pages that state today's rules and decision records that say why, with every cross-reference generated and checked, and not a wiki, commit messages alone, or a log of records with a hand-kept index, to have one place that says how an area works now and why, accepting a little writing in each commit that changes a rule.
 
 ## Context
 
-{{PROJECT}} will make many design choices, and the people and AI agents working on it later will need to know why each was made. Code shows what was built, not why, or what was considered and turned down. Without the reasons, settled questions get reopened and choices get undone by someone who didn't know they were choices.
-
-A single architecture page and a list of decisions in number order are easy to start with, but both grow with every decision until nobody reads them whole.
+Code shows what was built, not why, or what was considered and turned down. A log of decision records alone doesn't stay readable: in the project this setup grew out of, almost half of 173 records had been amended by later ones, so learning how one part worked could mean following a chain of 47 records. Its hand-kept index and back-links drifted from the records, and agents working in parallel gave different records the same number.
 
 ## Decision
 
-1. **Every design choice gets a numbered record** in `docs/design/`, in the same commit as the change it describes. That includes new dependencies, storage and schema, hosting and cost, sign-in and security, outside services, and behaviour an agent relies on. A record states the decision in its title and gives the context, the decision, the alternatives and the consequences.
-2. **Records are history.** An accepted record isn't rewritten. A later record supersedes or amends it, and the old one's status says so. Small findings go in a dated update at the end, five at most; after that, a new record states the current design and supersedes it.
-3. **The overview is short, with a page per area.** `architecture.md` says what the system is, how its parts connect and how data moves between them. Each area's page lists its components and the data it keeps. The areas to start with: {{AREA_LIST}}.
-4. **The index is grouped by area.** `README.md` lists each record once under its area, in number order, with a one-line title. Superseded and rejected records go at the end. Design work reads the overview, one area page and that area's part of the index, not every record.
-5. **Big changes get a plan.** A proposal with options and a recommendation comes first, then the owner's calls as numbered questions, then Proposed records and `plan-<name>.md` with phases. Building starts only when the owner approves the plan, and each phase moves its records to Accepted with what was built.
-6. **Agents are told, and the layout is checked.** `CLAUDE.md` gives AI agents these rules. `scripts/check_design_docs.py` checks the layout; it doesn't judge whether the overview stays short or which area something belongs to.
+1. **Area pages say how things work now.** `architecture.md` is a short overview. Each area's page has its **Rules today** (one line per rule, citing its record and its test), its components and its data. A change to a rule edits its line in the same commit as the code.
+2. **Records say why,** for choices that are hard to reverse, cross areas, or trade one quality for another. A smaller call is a line in Rules today. Records are history: a changed decision is a new record that amends or supersedes the old one in its front matter.
+3. **The rest is generated** by `scripts/design_docs.py sync`: each record's header, the index, the plans list and each area's list of records.
+4. **Numbers are claimed, not picked.** `scripts/design_docs.py new` takes the next number through git, so two agents can't take the same one.
+5. **The check enforces it** before every commit: front matter, links, the generated parts, rules that cite records in effect, the tests named in `enforced-by`, and records under 600 words.
+6. **Big changes get a plan:** options and a recommendation, the owner's calls, Proposed records and a phased plan, built only once the owner approves it.
+
+The areas to start with: {{AREA_LIST}}.
 
 ## Alternatives considered
 
-- **No records, relying on commit messages and code comments:** the reasons end up scattered across history, and a reversal leaves no trace of what it reversed.
+- **Commit messages and code comments only:** the reasons scatter across history, and a reversal leaves no trace of what it reversed.
 - **A wiki or documents outside the repo:** they drift from the code, and an agent working in the repo doesn't see them.
-- **One architecture page and one list in number order:** fine at first, but later too long to read whole, and finding an area's records means reading all of them.
+- **Records alone, with a hand-kept index:** the current design has to be pieced together from chains of amendments, and the index drifts from the records.
 
 ## Consequences
 
-- Every design change carries a little writing, in the same commit.
-- Someone decides which area a new record or component belongs to, and a change across areas updates two pages.
-- The overview has to stay short. That's a review point, since the check can't judge it.
+- A change to a rule carries a line of writing in the same commit; a real decision carries a short record.
+- Someone decides which area a rule or a record belongs to.
 - **Revisit** if an area page grows past about 3,000 words (split the area), or if the areas stop matching how work on {{PROJECT}} divides.

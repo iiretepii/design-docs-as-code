@@ -1,0 +1,520 @@
+"""Tests for the kit: new-project.py and template/scripts/design_docs.py.
+
+    python3 -m unittest discover -s tests
+
+Only the standard library and git.
+"""
+from __future__ import annotations
+
+import datetime
+import importlib.util
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+KIT = Path(__file__).resolve().parent.parent
+PY = sys.executable
+
+
+def run(*args, cwd=None, check=True) -> subprocess.CompletedProcess:
+    return subprocess.run([str(a) for a in args], cwd=cwd, capture_output=True, text=True, check=check,
+                          stdin=subprocess.DEVNULL)
+
+
+def git(root: Path, *args) -> subprocess.CompletedProcess:
+    return run("git", "-c", "user.name=t", "-c", "user.email=t@localhost", *args, cwd=root)
+
+
+def load(script: Path):
+    spec = importlib.util.spec_from_file_location(f"design_docs_{id(script)}", script)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class Project:
+    """A project set up by new-project.py, in a git repository, with Core and Operations areas."""
+
+    def __init__(self, base: Path, name: str = "proj"):
+        self.root = base / name
+        self.root.mkdir()
+        git(self.root, "init", "-q")
+        run(PY, KIT / "new-project.py", self.root, "--name", "Demo", "--area", "Core: the main features",
+            "--area", "Operations: tooling, tests and these docs")
+        self.design = self.root / "docs" / "design"
+        self.script = self.root / "scripts" / "design_docs.py"
+
+    def dd(self, *args) -> subprocess.CompletedProcess:
+        return run(PY, self.script, *args, cwd=self.root, check=False)
+
+    def check(self) -> tuple[list[str], list[str]]:
+        return load(self.script).check(self.root)
+
+    def record(self, num: str, slug: str, status: str = "Accepted", area: str = "core", extra: str = "",
+               body: str = "A short decision.", enforced: str = '["review"]') -> Path:
+        front = f"status: {status}\ndate: 2026-12-01\narea: {area}\n{extra}"
+        if enforced:
+            front += f"enforced-by: {enforced}\n"
+        p = self.design / f"{num}-{slug}.md"
+        p.write_text(f"---\n{front}---\n\n# {num}. {slug.replace('-', ' ').capitalize()}\n\n{body}\n")
+        return p
+
+    def sync(self) -> None:
+        out = self.dd("sync")
+        assert out.returncode == 0, out.stdout + out.stderr
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.p = Project(self.base)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def assertError(self, fragment: str):
+        errors, _ = self.p.check()
+        self.assertTrue(any(fragment in e for e in errors), f"no error with {fragment!r} in:\n" + "\n".join(errors))
+
+    def assertClean(self):
+        errors, _ = self.p.check()
+        self.assertEqual(errors, [])
+
+
+class NewProject(Base):
+    def test_a_new_project_passes_with_its_first_record_generated_into_the_index(self):
+        self.assertClean()
+        readme = (self.p.design / "README.md").read_text()
+        self.assertIn("| [0001](0001-record-design-decisions.md) |", readme)
+        ops = readme.index("### Operations")
+        self.assertGreater(readme.index("[0001]"), ops)
+        self.assertIn("design_docs.py check", (self.p.root / ".git" / "hooks" / "pre-commit").read_text())
+        self.assertIn("## Design decisions", (self.p.root / "CLAUDE.md").read_text())
+
+    def test_it_never_overwrites(self):
+        out = run(PY, KIT / "new-project.py", self.p.root, "--name", "Again", check=False)
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("already has files", out.stderr)
+
+    def test_an_existing_hook_is_left_alone(self):
+        other = self.base / "other"
+        other.mkdir()
+        git(other, "init", "-q")
+        (other / ".git" / "hooks" / "pre-commit").write_text("#!/bin/sh\necho mine\n")
+        out = run(PY, KIT / "new-project.py", other, "--name", "Other")
+        self.assertIn("left alone", out.stdout)
+        self.assertEqual((other / ".git" / "hooks" / "pre-commit").read_text(), "#!/bin/sh\necho mine\n")
+
+
+class Numbers(Base):
+    def test_two_records_with_one_number_fail(self):
+        self.p.record("0002", "use-postgres")
+        self.p.record("0002", "use-sqlite")
+        self.p.sync()
+        self.assertError("2 records share the number 0002")
+
+    def test_reserve_takes_the_next_number_and_never_the_same_twice(self):
+        self.assertEqual(self.p.dd("reserve").stdout.strip(), "0002")
+        self.assertEqual(self.p.dd("reserve").stdout.strip(), "0003")
+        tree = git(self.p.root, "mktree").stdout.strip()
+        commit = git(self.p.root, "commit-tree", tree, "-m", "someone else").stdout.strip()
+        git(self.p.root, "update-ref", "refs/design-docs/records/0004", commit)
+        self.assertEqual(self.p.dd("reserve").stdout.strip(), "0005")
+
+    def test_worktrees_of_one_clone_share_the_claims(self):
+        git(self.p.root, "add", "-A")
+        git(self.p.root, "commit", "-q", "--no-verify", "-m", "docs")
+        git(self.p.root, "worktree", "add", "-q", str(self.base / "wt"))
+        self.assertEqual(self.p.dd("reserve").stdout.strip(), "0002")
+        other = run(PY, self.base / "wt" / "scripts" / "design_docs.py", "reserve", cwd=self.base / "wt")
+        self.assertEqual(other.stdout.strip(), "0003")
+
+    def test_clones_claim_through_the_remote(self):
+        remote = self.base / "remote.git"
+        run("git", "init", "-q", "--bare", remote)
+        git(self.p.root, "add", "-A")
+        git(self.p.root, "commit", "-q", "--no-verify", "-m", "docs")
+        git(self.p.root, "remote", "add", "origin", str(remote))
+        git(self.p.root, "push", "-q", "origin", "HEAD:refs/heads/main")
+        clone = self.base / "clone"
+        run("git", "clone", "-q", "--branch", "main", remote, clone)
+        self.assertEqual(self.p.dd("reserve", "--remote", "origin").stdout.strip(), "0002")
+        theirs = run(PY, clone / "scripts" / "design_docs.py", "reserve", "--remote", "origin", cwd=clone)
+        self.assertEqual(theirs.stdout.strip(), "0003")
+
+        # A race: the clone claims a number someone else pushed after it last looked. The push is refused as
+        # stale, and it moves on to the next number.
+        mod = load(clone / "scripts" / "design_docs.py")
+        real_git, skipped = mod.git, []
+
+        def blind_first_fetch(root, *args, stdin=None):
+            if args[:1] == ("fetch",) and not skipped:
+                skipped.append(args)
+                return subprocess.CompletedProcess(args, 0, "", "")
+            return real_git(root, *args, stdin=stdin)
+
+        self.assertEqual(self.p.dd("reserve", "--remote", "origin").stdout.strip(), "0004")
+        git(clone, "update-ref", "-d", "refs/design-docs/records/0003")  # it forgets its own, too
+        mod.git = blind_first_fetch
+        self.assertEqual(mod.reserve(clone, "records", "origin"), "0005")
+
+    def test_new_writes_a_numbered_record_that_passes(self):
+        out = self.p.dd("new", "Use SQLite for local storage", "--area", "core")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        path = self.p.design / "0002-use-sqlite-for-local-storage.md"
+        self.assertEqual(out.stdout.strip(), "docs/design/0002-use-sqlite-for-local-storage.md")
+        text = path.read_text()
+        self.assertIn("# 0002. Use SQLite for local storage", text)
+        self.assertIn("area: core", text)
+        self.assertIn(f"date: {datetime.date.today().isoformat()}", text)
+        self.assertIn("- **Status:** Proposed", text)
+        self.assertClean()
+
+    def test_renumber_moves_a_collision_and_fixes_its_links(self):
+        self.p.record("0002", "use-postgres")
+        self.p.record("0002", "use-sqlite", extra='related: ["0001"]\n')
+        (self.p.design / "0001-record-design-decisions.md").write_text(
+            (self.p.design / "0001-record-design-decisions.md").read_text()
+            + "\nSee [0002](0002-use-sqlite.md).\n")
+        out = self.p.dd("renumber", "docs/design/0002-use-sqlite.md")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertTrue((self.p.design / "0003-use-sqlite.md").exists())
+        self.assertIn("# 0003. ", (self.p.design / "0003-use-sqlite.md").read_text())
+        self.assertIn("[0002](0003-use-sqlite.md)", (self.p.design / "0001-record-design-decisions.md").read_text())
+        self.assertClean()
+
+
+class Links(Base):
+    def test_status_and_index_are_worked_out_from_forward_links(self):
+        self.p.record("0002", "amend-the-first", extra='amends: ["0001"]\n')
+        self.p.record("0003", "replace-the-second", extra='supersedes: ["0002"]\n')
+        self.p.sync()
+        self.assertClean()
+        first = (self.p.design / "0001-record-design-decisions.md").read_text()
+        self.assertIn("- **Status:** Accepted (amended by [0002](0002-amend-the-first.md))", first)
+        second = (self.p.design / "0002-amend-the-first.md").read_text()
+        self.assertIn("- **Status:** Superseded by [0003](0003-replace-the-second.md)", second)
+        readme = (self.p.design / "README.md").read_text()
+        last = readme.index("### Superseded and rejected")
+        self.assertGreater(readme.index("| [0002]"), last)
+        self.assertLess(readme.index("| [0003]"), last)
+
+    def test_a_link_can_say_what_it_changed_and_both_records_show_it(self):
+        self.p.record("0002", "renumber-things", extra='amends: ["0001 (how numbers are picked, see 0001)"]\n')
+        self.p.sync()
+        self.assertClean()
+        self.assertIn("- **Status:** Accepted (amended by [0002](0002-renumber-things.md): how numbers are picked, "
+                      "see [0001](0001-record-design-decisions.md))",
+                      (self.p.design / "0001-record-design-decisions.md").read_text())
+        self.assertIn("- **Amends:** [0001](0001-record-design-decisions.md) (how numbers are picked, see "
+                      "[0001](0001-record-design-decisions.md))", (self.p.design / "0002-renumber-things.md").read_text())
+        readme = (self.p.design / "README.md").read_text()
+        self.assertIn("| Accepted (amended by 0002) |", readme)  # the index keeps it short
+
+    def test_long_link_lists_go_on_lines_of_their_own(self):
+        self.p.record("0002", "first-part")
+        self.p.record("0003", "second-part")
+        self.p.record("0004", "both", extra="amends:\n  - \"0002 (a long note about the first part of it)\"\n"
+                                            "  - \"0003 (a long note about the second part of it)\"\n")
+        self.p.sync()
+        self.assertClean()
+        mod = load(self.p.script)
+        front = mod.parse_front((self.p.design / "0004-both.md").read_text())[0]
+        self.assertEqual(front["amends"], ["0002 (a long note about the first part of it)",
+                                           "0003 (a long note about the second part of it)"])
+        dumped = mod.dump_front(front, mod.RECORD_KEYS)
+        self.assertIn('amends:\n  - "0002 (a long note about the first part of it)"\n', dumped)
+        self.assertEqual(mod.parse_front(dumped + "\n# 0004. Both\n")[0], front)
+
+    def test_record_numbers_are_quoted_so_yaml_readers_keep_them(self):
+        self.p.record("0002", "amend-it", extra="amends: [0001]\n")
+        self.p.sync()
+        self.assertError('quote 0001 in amends ("0001")')
+
+    def test_a_list_can_start_at_the_margin(self):
+        self.p.record("0002", "amend-it", extra='amends:\n- "0001 (the numbering)"\n')
+        self.p.sync()
+        self.assertClean()
+
+    def test_a_link_note_goes_in_brackets(self):
+        self.p.record("0002", "amend-it", extra='amends: ["0001 how numbers are picked"]\n')
+        self.p.sync()
+        self.assertError("write a record number, with any note in brackets")
+
+    def test_a_proposal_changes_nothing_until_it_is_accepted(self):
+        self.p.record("0002", "maybe-replace", status="Proposed", extra='supersedes: ["0001"]\n')
+        self.p.sync()
+        self.assertClean()
+        self.assertIn("- **Status:** Accepted\n", (self.p.design / "0001-record-design-decisions.md").read_text())
+        self.assertIn("- **Would supersede:** [0001]", (self.p.design / "0002-maybe-replace.md").read_text())
+
+    def test_a_link_to_a_record_that_does_not_exist_fails(self):
+        self.p.record("0002", "amend-nothing", extra='amends: ["0999"]\n')
+        self.p.sync()
+        self.assertError("amends lists 0999, which doesn't exist")
+
+    def test_a_hand_edited_generated_block_fails_until_sync(self):
+        first = self.p.design / "0001-record-design-decisions.md"
+        first.write_text(first.read_text().replace("- **Status:** Accepted", "- **Status:** Rejected"))
+        self.assertError("0001-record-design-decisions.md is out of date")
+        self.p.sync()
+        self.assertClean()
+
+    def test_superseded_is_not_written_by_hand(self):
+        self.p.record("0002", "old-way", status="Superseded by 0001")
+        self.p.sync()
+        self.assertError("'Superseded' is worked out")
+
+    def test_a_status_note_needs_brackets_not_a_colon(self):
+        self.p.record("0002", "not-needed", status="Rejected: not needed", enforced="")
+        self.p.sync()
+        self.assertError("put the status's note in brackets")
+
+
+class Rules(Base):
+    def test_an_accepted_record_names_what_enforces_it_and_it_exists(self):
+        self.p.record("0002", "no-enforcer", enforced="")
+        self.p.record("0003", "missing-test", enforced='["tests/test_nothing.py::test_x"]')
+        self.p.record("0004", "missing-name", enforced='["scripts/design_docs.py::no_such_function"]')
+        self.p.record("0005", "real-check", enforced='["scripts/design_docs.py::reserve"]')
+        self.p.sync()
+        errors, _ = self.p.check()
+        joined = "\n".join(errors)
+        self.assertIn("0002-no-enforcer.md: name what enforces it", joined)
+        self.assertIn("tests/test_nothing.py doesn't exist", joined)
+        self.assertIn("has no no_such_function", joined)
+        self.assertNotIn("0005-real-check", joined)
+
+    def test_a_record_over_the_word_budget_fails(self):
+        self.p.record("0002", "long-winded", body="word " * 700)
+        self.p.sync()
+        self.assertError("0002-long-winded.md is ")
+
+    def test_the_owner_calls_and_as_built_do_not_count_toward_the_budget(self):
+        body = "Short.\n\n## The owner's calls (2026-12-01)\n\n" + "word " * 700 + "\n\n## As built (2026-12-02)\n\nx\n"
+        self.p.record("0002", "with-calls", body=body)
+        self.p.sync()
+        self.assertClean()
+
+    def test_rules_today_cite_records_in_effect_and_tests_that_exist(self):
+        self.p.record("0002", "old-rule")
+        self.p.record("0003", "new-rule", extra='supersedes: ["0002"]\n')
+        page = self.p.design / "architecture-core.md"
+        text = page.read_text().replace(
+            "- _None yet._",
+            "- **Rule one.** Why: [0003](0003-new-rule.md). Test: `scripts/design_docs.py::sync`.\n"
+            "- **Rule two.** Why: [0002](0002-old-rule.md).\n"
+            "- **Rule three, with no reason.**\n"
+            "- **Rule four.** Why: [0003](0003-new-rule.md). Test: `tests/test_missing.py`.")
+        page.write_text(text)
+        self.p.sync()
+        errors, _ = self.p.check()
+        joined = "\n".join(errors)
+        self.assertNotIn("Rule one", joined)
+        self.assertIn("a rule cites 0002, which is Superseded by 0003", joined)
+        self.assertIn("a rule cites no record: **Rule three", joined)
+        self.assertIn("a rule's test is missing (tests/test_missing.py doesn't exist)", joined)
+
+    def test_code_cites_records_that_exist(self):
+        self.p.record("0002", "old-rule")
+        self.p.record("0003", "new-rule", extra='supersedes: ["0002"]\n')
+        self.p.sync()
+        (self.p.root / "app.py").write_text("# keeps the device asleep (ADR 0001)\n# old (ADR 0002)\n# ADR 0099\n")
+        git(self.p.root, "add", "app.py")
+        errors, warnings = self.p.check()
+        self.assertTrue(any("ADR 0099 is cited but doesn't exist: app.py:3" in e for e in errors), errors)
+        self.assertTrue(any("ADR 0002 (Superseded by 0003) is cited in app.py:2" in w for w in warnings), warnings)
+        self.assertFalse(any("0001" in e for e in errors))
+
+
+class Plans(Base):
+    def test_plans_are_listed_by_their_status_and_their_records_link_back(self):
+        (self.p.design / "plan-big-change.md").write_text(
+            '---\nstatus: open\ndate: 2026-12-01\nrecords: ["0001"]\n---\n\n# Plan: the big change\n\nWhy.\n')
+        self.p.sync()
+        self.assertClean()
+        readme = (self.p.design / "README.md").read_text()
+        open_list = readme[readme.index("Open:"): readme.index("Proposed, not started:")]
+        self.assertIn("[the big change](plan-big-change.md) (records [0001]", open_list)
+        self.assertIn("- **Plan:** [the big change](plan-big-change.md)",
+                      (self.p.design / "0001-record-design-decisions.md").read_text())
+
+    def test_a_plan_needs_a_known_status(self):
+        (self.p.design / "plan-x.md").write_text('---\nstatus: someday\ndate: 2026-12-01\n---\n\n# Plan: x\n')
+        self.p.sync()
+        self.assertError("status 'someday' isn't one of")
+
+
+
+class OldStatusLines(unittest.TestCase):
+    """adopt reads who amended or superseded a record from the old status lines, whose shapes vary."""
+
+    def test_the_numbers_listed_after_superseded_by_or_amended_by(self):
+        dd = load(KIT / "template" / "scripts" / "design_docs.py")
+        cases = [
+            ("Superseded by", "Superseded by [0164](a.md) on 2026-12-12, which states the current design "
+             "([0163](b.md)). It was Accepted (amended by [0042](c.md), [0044](d.md): a note; [0096](e.md): another)",
+             ["0164"]),
+            ("Superseded by", "Superseded by [0108](a.md) (2026-12-06: the token is gone; a connector sends its own). "
+             "Before that: Accepted, amended by [0028](b.md) (a note); [0097](c.md): another", ["0108"]),
+            ("amended by", "Accepted; its name amended by [0020](a.md) (a note); [0110](b.md): another", ["0020", "0110"]),
+            ("amended by", "Accepted (amended by [0100](a.md): a note; [0103](b.md): another; [0104](c.md): a third)",
+             ["0100", "0103", "0104"]),
+            ("amended by", "Accepted (amended by 0016, 0028, 0096 and 0107)", ["0016", "0028", "0096", "0107"]),
+            ("amended by", "Accepted; one part amended by [0016](a.md) (a note); another part amended by [0125](b.md)",
+             ["0016", "0125"]),
+        ]
+        for phrase, text, want in cases:
+            with self.subTest(text=text[:40]):
+                self.assertEqual([n for n, _ in dd._mentions_after(phrase, text)], want)
+
+    def test_what_a_status_says_each_record_changed(self):
+        dd = load(KIT / "template" / "scripts" / "design_docs.py")
+        said = dd._mentions_after("amended by", 'Accepted; "opt-in" import amended by [0016](a.md) (scope now '
+                                                "default); the floor amended by [0125](b.md); [0130](c.md): a note")
+        self.assertEqual(said, [("0016", '"opt-in" import — scope now default'), ("0125", "the floor"),
+                                ("0130", "a note")])
+
+V1_README = """# Design documents
+
+Intro.
+
+## Plans
+
+Open:
+
+- [plan-big.md](plan-big.md): the big change (0002–0003). Phase 1 is built.
+
+Proposed, not started:
+
+- None yet.
+
+Finished:
+
+- None yet.
+
+## Index
+
+Each record is listed once.
+
+### Core
+
+How it works: [architecture-core.md](architecture-core.md).
+
+| # | Decision | Status |
+|---|---|---|
+| [0001](0001-first.md) | The first decision, as the index puts it | Accepted (amended by 0002) |
+| [0002](0002-second.md) | Second | Accepted |
+| [0005](0005-fifth.md) | Fifth | Accepted |
+
+### Operations
+
+How it works: [architecture-operations.md](architecture-operations.md).
+
+| # | Decision | Status |
+|---|---|---|
+
+### Superseded and rejected
+
+| # | Decision | Status |
+|---|---|---|
+| [0003](0003-third.md) | Third | Superseded by [0005](0005-fifth.md) |
+| [0004](0004-fourth.md) | Fourth | Rejected: not needed (see [0005](0005-fifth.md)) |
+
+## Adding a decision
+
+1. Copy the template to the next number.
+"""
+
+
+class Adopt(unittest.TestCase):
+    def test_an_old_layout_moves_to_front_matter_and_generated_parts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            d = root / "docs" / "design"
+            d.mkdir(parents=True)
+            (root / "scripts").mkdir()
+            (root / "scripts" / "design_docs.py").write_text((KIT / "template/scripts/design_docs.py").read_text())
+            (d / "architecture.md").write_text(
+                "# Architecture\n\n| Area | What |\n|---|---|\n| [Core](architecture-core.md) | main |\n"
+                "| [Operations](architecture-operations.md) | tooling |\n")
+            for slug in ("core", "operations"):
+                (d / f"architecture-{slug}.md").write_text(
+                    f"# Architecture: {slug.capitalize()}\n\nPart of the [overview](architecture.md).\n\n"
+                    "## Components\n\n| A | B |\n|---|---|\n")
+            (d / "README.md").write_text(V1_README)
+            heads = {
+                "0001-first.md": "# 0001. The first decision\n\n- **Status:** Accepted; its first part amended by "
+                                 "[0002](0002-second.md) (a note that names 0004); its second part amended by "
+                                 "[0005](0005-fifth.md)\n- **Date:** 2026-11-01\n",
+                "0002-second.md": "# 0002. Second\n\n- **Status:** Accepted\n- **Date:** 2026-11-02\n"
+                                  "- **Builds on:**\n  - [0001](0001-first.md)\n"
+                                  "- **Supersedes:** [0001](0001-first.md) (only how it names things)\n",
+                "0003-third.md": "# 0003. Third\n\n- **Status:** Superseded by [0005](0005-fifth.md)\n"
+                                 "- **Date:** 2026-11-03\n",
+                "0004-fourth.md": "# 0004. Fourth\n\n- **Status:** Rejected: not needed (see [0005](0005-fifth.md))\n"
+                                  "- **Date:** 2026-11-04\n",
+                "0005-fifth.md": "# 0005. Fifth\n\n- **Status:** Accepted\n- **Date:** 2026-11-05\n"
+                                 "- **Supersedes:** [0003](0003-third.md) (consolidated per [0002](0002-second.md))\n"
+                                 "- **Informs:** [0001](0001-first.md)\n",
+            }
+            for name, head in heads.items():
+                (d / name).write_text(head + "\n## Context\n\nWhy it was needed.\n")
+            (d / "plan-big.md").write_text(
+                "# Plan: the big change\n\n- **Status:** approved by the owner\n- **Date:** 2026-11-02\n"
+                "- **Records:**\n  - [0002](0002-second.md): one part\n  - [0003](0003-third.md): another\n")
+            (d / "plan-small.md").write_text(
+                "# Plan: a small change\n\n- **Status:** proposed\n- **Date:** 2026-11-05\n"
+                "- **Record:** [0005](0005-fifth.md). It holds the reasons.\n")
+
+            out = run(PY, root / "scripts" / "design_docs.py", "adopt", cwd=root)
+            self.assertIn("5 records moved to front matter", out.stdout)
+            mod = load(root / "scripts" / "design_docs.py")
+            errors, _ = mod.check(root)
+            self.assertEqual(errors, [])
+
+            second = (d / "0002-second.md").read_text()
+            self.assertIn('builds-on: ["0001"]', second)
+            self.assertIn('amends: ["0001 (only how it names things)"]', second)  # its Supersedes kept 0001 in effect
+            first = (d / "0001-first.md").read_text()
+            self.assertIn("status: Accepted\n", first)
+            self.assertIn("- **Status:** Accepted (amended by [0002](0002-second.md): only how it names things; "
+                          "[0005](0005-fifth.md): its second part)", first)  # 0005's note comes from 0001's status
+            self.assertNotIn("supersedes", second)  # its "Supersedes" left 0001 in effect, so it amends it
+            self.assertIn("'Supersedes' lines became amends, because the older record stayed in effect: 0002→0001",
+                          out.stdout)
+            self.assertIn("summary: The first decision, as the index puts it\n---\n\n# 0001.", (d / "0001-first.md").read_text())
+            third = (d / "0003-third.md").read_text()
+            self.assertIn("status: Accepted\n", third)
+            self.assertIn("area: core", third)  # its successor's area
+            self.assertIn("- **Status:** Superseded by [0005](0005-fifth.md): consolidated per "
+                          "[0002](0002-second.md)\n", third)
+            fourth = (d / "0004-fourth.md").read_text()
+            self.assertIn("status: Rejected — not needed (see 0005)", fourth)
+            self.assertIn("- **Status:** Rejected — not needed (see [0005](0005-fifth.md))", fourth)
+            self.assertIn("area: core", fourth)  # the area of the record its status names
+            fifth = (d / "0005-fifth.md").read_text()
+            self.assertIn('supersedes: ["0003 (consolidated per 0002)"]', fifth)  # not 0002, named in a note
+            self.assertIn("- **Supersedes:** [0003](0003-third.md) (consolidated per [0002](0002-second.md))", fifth)
+            self.assertNotIn("0004", (d / "0004-fourth.md").read_text().split("---")[1].replace("0004-", ""))
+            self.assertIn('related: ["0001"]', fifth)
+            plan = (d / "plan-big.md").read_text()
+            self.assertTrue(plan.startswith('---\nstatus: open\ndate: 2026-11-02\nsummary: Phase 1 is built.\n'), plan)
+            self.assertIn('records: ["0002", "0003"]', plan)
+            self.assertIn('records: ["0005"]', (d / "plan-small.md").read_text())
+            self.assertIn("plan-small.md wasn't listed under Plans; it's marked proposed", out.stdout)
+            readme = (d / "README.md").read_text()
+            self.assertIn("## Adding a decision", readme)
+            self.assertIn("Each record is listed once.", readme)
+            self.assertEqual(len(re.findall(r"BEGIN GENERATED (plans|index)", readme)), 2)
+            self.assertIn("## Rules today", (d / "architecture-core.md").read_text())
+            today = datetime.date.today().isoformat()
+            self.assertIn(f'STRICT_FROM = "{today}"', (root / "scripts" / "design_docs.py").read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()
