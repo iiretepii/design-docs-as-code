@@ -4,13 +4,17 @@ _Last updated: {{DATE}}_
 
 Part of the [architecture overview](architecture.md), which has the diagram of the parts and how data moves between them. This page covers {{SCOPE}}.
 
+<!-- Optional: add YAML front matter at the top of this file with `paths: ["src/<area>/**"]` so
+`scripts/design_docs.py context <files>` maps files to this area and `sync` generates `.claude/rules/design-<area>.md`. -->
+
 ## Rules today
 
-<!-- One line per rule this area keeps now: the rule, the record that explains it, and the test that pins it.
+<!-- One line per rule this area keeps now: the rule, the accepted record that explains it (or
+`Call (YYYY-MM-DD): <reason>` for a small call that needs no record), and the test that pins it.
 For example:
 - **A session with no update for 6 hours is closed as interrupted when a new one starts.** Why: [NNNN](NNNN-title.md). Test: `tests/test_sessions.py::test_stale_session_closes`.
-Change, add or remove a line in the same commit as the code that changes the rule. A small call, such as an order, a
-colour or a label, is a line here too. -->
+- **Lists sort by the name people gave things, then by the date they were added.** Call (YYYY-MM-DD): owner preference. Test: `tests/test_lists.py::test_sort_order`.
+Change, add or remove a line in the same commit as the code that changes the rule. -->
 
 - _None yet._
 
@@ -28,5 +32,4 @@ colour or a label, is a line here too. -->
 
 ## Records
 
-<!-- BEGIN GENERATED records: written by `python3 scripts/design_docs.py sync`; don't edit -->
-<!-- END GENERATED records -->
+All decision records for this area are listed in the [index](README.md).

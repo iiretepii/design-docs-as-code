@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime
 import importlib.util
+import json
 import re
 import subprocess
 import sys
@@ -54,8 +55,11 @@ class Project:
         return load(self.script).check(self.root)
 
     def record(self, num: str, slug: str, status: str = "Accepted", area: str = "core", extra: str = "",
-               body: str = "A short decision.", enforced: str = '["review"]') -> Path:
+               body: str = "A short decision.", enforced: str = '["review (test fixture)"]',
+               rule: str = '"none (test fixture)"') -> Path:
         front = f"status: {status}\ndate: 2026-12-01\narea: {area}\n{extra}"
+        if rule and "rule:" not in extra:
+            front += f"rule: {rule}\n"
         if enforced:
             front += f"enforced-by: {enforced}\n"
         p = self.design / f"{num}-{slug}.md"
@@ -93,14 +97,28 @@ class NewProject(Base):
         ops = readme.index("### Operations")
         self.assertGreater(readme.index("[0001]"), ops)
         self.assertIn("design_docs.py check", (self.p.root / ".git" / "hooks" / "pre-commit").read_text())
-        self.assertIn("## Design decisions", (self.p.root / "CLAUDE.md").read_text())
+        self.assertIn("## Design decisions", (self.p.root / "AGENTS.md").read_text())
+        self.assertIn("@AGENTS.md", (self.p.root / "CLAUDE.md").read_text())
+        # Area pages stay slim: no duplicated generated records table, and Operations starts with 0001's rule.
+        ops_page = (self.p.design / "architecture-operations.md").read_text()
+        self.assertNotIn("BEGIN GENERATED records", ops_page)
+        self.assertIn("[0001](0001-record-design-decisions.md)", ops_page)
 
-    def test_claude_md_points_at_the_area_pages_and_has_hard_lines(self):
-        text = (self.p.root / "CLAUDE.md").read_text()
+    def test_agents_md_points_at_the_area_pages_and_has_hard_lines(self):
+        text = (self.p.root / "AGENTS.md").read_text()
         self.assertIn("## Where the rules are", text)
         self.assertIn("| the main features | `core` |", text)
         self.assertIn("## Hard lines", text)
         self.assertNotIn("{{", text)
+
+    def test_tracked_hook_installs_into_githooks(self):
+        other = self.base / "tracked"
+        other.mkdir()
+        git(other, "init", "-q")
+        out = run(PY, KIT / "new-project.py", other, "--name", "Tracked", "--tracked-hook")
+        self.assertIn(".githooks/pre-commit", out.stdout)
+        self.assertTrue((other / ".githooks" / "pre-commit").is_file())
+        self.assertEqual(git(other, "config", "--get", "core.hooksPath").stdout.strip(), ".githooks")
 
     def test_the_script_says_which_kit_it_came_from(self):
         out = self.p.dd("--version").stdout
@@ -195,7 +213,8 @@ class Numbers(Base):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertTrue((self.p.design / "0003-use-sqlite.md").exists())
         self.assertIn("# 0003. ", (self.p.design / "0003-use-sqlite.md").read_text())
-        self.assertIn("[0002](0003-use-sqlite.md)", (self.p.design / "0001-record-design-decisions.md").read_text())
+        self.assertIn("[0003](0003-use-sqlite.md)", (self.p.design / "0001-record-design-decisions.md").read_text())
+        self.assertNotIn("README.md:", out.stdout)
         self.assertClean()
 
 
@@ -327,7 +346,7 @@ class Rules(Base):
         joined = "\n".join(errors)
         self.assertNotIn("Rule one", joined)
         self.assertIn("a rule cites 0002, which is Superseded by 0003", joined)
-        self.assertIn("a rule cites no record: **Rule three", joined)
+        self.assertIn("a rule cites no record", joined)
         self.assertIn("a rule's test is missing (tests/test_missing.py doesn't exist)", joined)
 
     def test_check_counts_the_rules_without_a_test_and_lists_them_when_asked(self):
@@ -339,7 +358,8 @@ class Rules(Base):
             "- **Loose.** Why: [0002](0002-a-rule.md)."))
         self.p.sync()
         out = self.p.dd("check").stdout
-        self.assertIn("2 rules, 1 without a test", out)
+        self.assertIn("3 rules, 1 without a test", out)
+        self.assertIn("1 test-enforced, 1 review-only", out)
         self.assertNotIn("untested:", out)
         listed = self.p.dd("check", "--untested").stdout
         self.assertIn("untested: architecture-core.md: **Loose.**", listed)
@@ -674,6 +694,285 @@ def old_project(root: Path, rows: str, heads: dict) -> Path:
     for name, head in heads.items():
         (d / name).write_text(head + "\n## Context\n\nWhy it was needed.\n")
     return d
+
+
+class AlignmentAndFixes(Base):
+    def test_small_call_passes_without_a_record_and_still_checks_tests(self):
+        page = self.p.design / "architecture-core.md"
+        page.write_text(page.read_text().replace(
+            "- _None yet._",
+            "- **Sort lists by name first.** Call (2026-12-14): owner preference. Test: `scripts/design_docs.py::sync`.\n"
+            "- **Bad test on call.** Call (2026-12-14): owner preference. Test: `tests/missing.py`."))
+        self.p.sync()
+        errors, _ = self.p.check()
+        joined = "\n".join(errors)
+        self.assertNotIn("Sort lists by name first", joined)
+        self.assertIn("a rule's test is missing (tests/missing.py doesn't exist)", joined)
+
+    def test_proposed_record_cannot_be_cited_in_rules_today_and_warns_in_code(self):
+        self.p.record("0002", "not-built-yet", status="Proposed", enforced="", rule="")
+        page = self.p.design / "architecture-core.md"
+        page.write_text(page.read_text().replace(
+            "- _None yet._",
+            "- **Not shipped yet.** Why: [0002](0002-not-built-yet.md)."))
+        (self.p.root / "draft_app.py").write_text("# (ADR 0002)\n")
+        self.p.sync()
+        errors, warnings = self.p.check()
+        self.assertTrue(any("a rule cites 0002, which is Proposed" in e for e in errors), errors)
+        self.assertTrue(any("ADR 0002 (Proposed) is cited in draft_app.py:1" in w for w in warnings), warnings)
+
+    def test_accepted_record_must_appear_in_rules_today_or_declare_rule_none(self):
+        self.p.record("0002", "orphan", rule="")
+        self.p.record("0003", "one-off", rule='"none (one-time migration)"')
+        self.p.record("0004", "bad-opt-out", rule='"none"')
+        self.p.sync()
+        errors, _ = self.p.check()
+        joined = "\n".join(errors)
+        self.assertIn("0002-orphan.md: accepted record isn't cited in any area's Rules today", joined)
+        self.assertNotIn("0003-one-off", joined)
+        self.assertIn("0004-bad-opt-out.md: rule 'none' must be \"none (<reason>)\"", joined)
+
+    def test_bare_review_fails_and_commented_out_test_fails(self):
+        (self.p.root / "sample_tests.py").write_text("# def test_disabled(): pass\ndef test_live(): pass\n")
+        self.p.record("0002", "bare-review", enforced='["review"]')
+        self.p.record("0003", "commented-test", enforced='["sample_tests.py::test_disabled"]')
+        self.p.record("0004", "live-test", enforced='["sample_tests.py::test_live"]')
+        self.p.sync()
+        errors, _ = self.p.check()
+        joined = "\n".join(errors)
+        self.assertIn('0002-bare-review.md: enforced-by names \'review\', but give a reason in brackets', joined)
+        self.assertIn("0003-commented-test.md: enforced-by names 'sample_tests.py::test_disabled', but sample_tests.py has no test_disabled", joined)
+        self.assertNotIn("0004-live-test", joined)
+
+    def test_rule_citing_amended_record_fails_until_amendment_is_acknowledged(self):
+        self.p.record("0002", "base-rule", rule="")
+        self.p.record("0003", "amend-rule", extra='amends: ["0002 (stricter limit)"]\n', rule="")
+        page = self.p.design / "architecture-core.md"
+        page.write_text(page.read_text().replace(
+            "- _None yet._",
+            "- **Base rule.** Why: [0002](0002-base-rule.md)."))
+        self.p.sync()
+        self.assertError("a rule cites 0002, amended by 0003")
+        # Updating the rule to cite 0003 as well clears both the amendment and orphan checks.
+        page.write_text(page.read_text().replace(
+            "Why: [0002](0002-base-rule.md).",
+            "Why: [0002](0002-base-rule.md), [0003](0003-amend-rule.md)."))
+        self.assertClean()
+
+    def test_consolidation_warning_after_three_amendments(self):
+        self.p.record("0002", "base")
+        self.p.record("0003", "amend-1", extra='amends: ["0002"]\n')
+        self.p.record("0004", "amend-2", extra='amends: ["0002"]\n')
+        self.p.record("0005", "amend-3", extra='amends: ["0002"]\n')
+        self.p.sync()
+        errors, warnings = self.p.check()
+        self.assertEqual(errors, [])
+        self.assertTrue(any("0002-base.md has been amended 3 times" in w for w in warnings), warnings)
+
+    def test_link_number_mismatch_in_rules_today_fails(self):
+        self.p.record("0002", "real")
+        page = self.p.design / "architecture-core.md"
+        page.write_text(page.read_text().replace(
+            "- _None yet._",
+            "- **Mismatched link.** Why: [0001](0002-real.md)."))
+        self.p.sync()
+        self.assertError("link [0001](0002-real.md) doesn't match the file's number 0002")
+
+    def test_supersedes_three_cycle_and_amends_supersedes_overlap_fail(self):
+        self.p.record("0002", "a", extra='supersedes: ["0004"]\n')
+        self.p.record("0003", "b", extra='supersedes: ["0002"]\n')
+        self.p.record("0004", "c", extra='supersedes: ["0003"]\n')
+        self.p.record("0005", "both", extra='amends: ["0001"]\nsupersedes: ["0001"]\n')
+        self.p.sync()
+        errors, _ = self.p.check()
+        joined = "\n".join(errors)
+        self.assertIn("supersedes cycle:", joined)
+        self.assertIn("0001 listed under both amends and supersedes", joined)
+
+    def test_section_scoped_word_count_cannot_be_bypassed_by_early_as_built(self):
+        body = "## As built (2026-12-01)\n\nBuilt.\n\n## Decision\n\n" + "word " * 650
+        self.p.record("0002", "sneaky-long", body=body)
+        self.p.sync()
+        self.assertError("0002-sneaky-long.md is ")
+
+    def test_untracked_files_and_multi_citations_are_checked(self):
+        self.p.record("0002", "second")
+        self.p.sync()
+        # Untracked file (not git-added) with ADR-0002 and multi-citation ADRs 0001, 0099
+        (self.p.root / "new_untracked.py").write_text("# ADR-0002\n# ADRs 0001, 0099\n")
+        errors, _ = self.p.check()
+        self.assertTrue(any("ADR 0099 is cited but doesn't exist: new_untracked.py:2" in e for e in errors), errors)
+        self.assertFalse(any("0002" in e for e in errors))
+
+    def test_four_digit_records_above_0999_linkify_without_matching_years(self):
+        self.p.record("1000", "thousandth", extra='amends: ["0001 (see 1000 in 2026)"]\n')
+        self.p.sync()
+        self.assertClean()
+        first = (self.p.design / "0001-record-design-decisions.md").read_text()
+        self.assertIn("[1000](1000-thousandth.md): see [1000](1000-thousandth.md) in 2026", first)
+
+    def test_plan_coherence_checks_date_and_finished_proposed_records(self):
+        self.p.record("0002", "still-proposed", status="Proposed", enforced="", rule="")
+        (self.p.design / "plan-bad.md").write_text(
+            '---\nstatus: finished\ndate: 2026-99\nrecords: ["0002"]\n---\n\n# Plan: bad\n')
+        (self.p.design / "plan-done.md").write_text(
+            '---\nstatus: open\ndate: 2026-12-01\nrecords: ["0001"]\n---\n\n# Plan: done\n')
+        self.p.sync()
+        errors, warnings = self.p.check()
+        joined = "\n".join(errors)
+        self.assertIn("plan-bad.md: date '2026-99' isn't YYYY-MM-DD", joined)
+        self.assertIn("plan-bad.md: finished plan still lists Proposed record 0002", joined)
+        self.assertTrue(any("plan-done.md is open but has no Proposed records left" in w for w in warnings), warnings)
+
+    def test_html_comment_in_architecture_overview_does_not_create_phantom_area(self):
+        arch = self.p.design / "architecture.md"
+        arch.write_text(arch.read_text() + "\n<!-- Example: [Ghost](architecture-ghost.md) -->\n")
+        self.assertClean()
+
+    def test_split_handles_escaped_trailing_backslash(self):
+        mod = load(self.p.script)
+        self.assertEqual(mod._split(r'"foo\\", "bar"'), [r'"foo\\"', '"bar"'])
+
+
+class ContextAndDiff(Base):
+    def test_area_paths_generate_claude_rules_and_power_context_command(self):
+        page = self.p.design / "architecture-core.md"
+        page.write_text('---\npaths: ["src/core/**"]\n---\n\n' + page.read_text())
+        self.p.record(
+            "0002", "never-wake",
+            body="In the context of devices, we decided never to wake implicitly.\n\n## Context\n\nDetails.\n",
+            enforced='["tests/test_core.py::test_sleep"]',
+            rule="",
+        )
+        page.write_text(page.read_text().replace(
+            "- _None yet._",
+            "- **Never wake implicitly.** Why: [0002](0002-never-wake.md). Test: `tests/test_core.py::test_sleep`."))
+        (self.p.root / "src" / "core").mkdir(parents=True)
+        (self.p.root / "src" / "core" / "worker.py").write_text("# Keep asleep (ADR 0002)\n")
+        (self.p.root / "tests").mkdir(exist_ok=True)
+        (self.p.root / "tests" / "test_core.py").write_text("def test_sleep():\n    assert True\n")
+        self.p.sync()
+        self.assertClean()
+
+        # sync generated .claude/rules/design-core.md pointing at the page
+        rule_file = self.p.root / ".claude" / "rules" / "design-core.md"
+        self.assertTrue(rule_file.is_file())
+        rule_text = rule_file.read_text()
+        self.assertIn('"src/core/**"', rule_text)
+        self.assertIn("docs/design/architecture-core.md", rule_text)
+
+        # context command returns matching area rules, cited ADR Y-statement, and enforced-by records
+        out = self.p.dd("context", "src/core/worker.py", "tests/test_core.py")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("Area: Core", out.stdout)
+        self.assertIn("Never wake implicitly.", out.stdout)
+        self.assertIn("In the context of devices, we decided never to wake implicitly.", out.stdout)
+        self.assertIn("Decisions pinned by these tests/checks", out.stdout)
+
+        # JSON output is valid and structured
+        jout = self.p.dd("context", "src/core/worker.py", "--json")
+        data = json.loads(jout.stdout)
+        self.assertEqual(data["areas"][0]["slug"], "core")
+        self.assertEqual(data["cited_records"][0]["num"], "0002")
+
+    def test_check_diff_and_json_output_summarize_human_review_signals(self):
+        page = self.p.design / "architecture-core.md"
+        page.write_text('---\npaths: ["src/core/**"]\n---\n\n' + page.read_text())
+        self.p.sync()
+        git(self.p.root, "add", "-A")
+        git(self.p.root, "commit", "-q", "--no-verify", "-m", "initial")
+
+        # Now add a Call, a rule opt-out, a review-only enforcer, and a code file citing ADR 0001
+        self.p.record("0002", "copy-tweak", enforced='["review (visual copy)"]', rule='"none (one-time tweak)"')
+        page.write_text(page.read_text().replace(
+            "- _None yet._",
+            "- **Use concise labels.** Call (2026-12-14): owner preference."))
+        (self.p.root / "src" / "core").mkdir(parents=True)
+        (self.p.root / "src" / "core" / "ui.py").write_text("# (ADR 0001)\n")
+        self.p.sync()
+
+        out = self.p.dd("check", "--diff", "HEAD")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("Alignment summary vs HEAD:", out.stdout)
+        self.assertIn("Areas touched: Core", out.stdout)
+        self.assertIn("New Call entries:", out.stdout)
+        self.assertIn("New rule opt-outs:", out.stdout)
+        self.assertIn("New review-only enforcers:", out.stdout)
+
+        jout = self.p.dd("check", "--diff", "HEAD", "--json")
+        self.assertEqual(jout.returncode, 0, jout.stdout + jout.stderr)
+        payload = json.loads(jout.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(len(payload["diff"]["new_calls"]), 1)
+        self.assertEqual(len(payload["diff"]["new_opt_outs"]), 1)
+        self.assertEqual(len(payload["diff"]["new_reviews"]), 1)
+
+
+class ParallelAgents(Base):
+    def test_draft_and_finalize_workflow_for_offline_agents(self):
+        out = self.p.dd("new", "Use SQLite offline", "--area", "core", "--draft")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        draft = self.p.design / "draft-use-sqlite-offline.md"
+        self.assertTrue(draft.is_file())
+        self.assertIn("# DRAFT. Use SQLite offline", draft.read_text())
+
+        # check fails on unfinalized draft unless --allow-drafts is passed
+        self.assertError("draft-use-sqlite-offline.md is an unfinalized draft")
+        ok_offline = self.p.dd("check", "--allow-drafts")
+        self.assertEqual(ok_offline.returncode, 0, ok_offline.stdout + ok_offline.stderr)
+
+        # finalize claims the real number, renames, updates H1 and syncs
+        fin = self.p.dd("finalize", "docs/design/draft-use-sqlite-offline.md")
+        self.assertEqual(fin.returncode, 0, fin.stderr)
+        self.assertEqual(fin.stdout.strip(), "docs/design/0002-use-sqlite-offline.md")
+        self.assertFalse(draft.exists())
+        final = self.p.design / "0002-use-sqlite-offline.md"
+        self.assertIn("# 0002. Use SQLite offline", final.read_text())
+        self.assertClean()
+
+    def test_custom_reserve_ref_prefix(self):
+        s = self.p.script.read_text().replace(
+            'RESERVE_REF_PREFIX = "refs/design-docs"',
+            'RESERVE_REF_PREFIX = "refs/notes/design-docs"',
+        )
+        self.p.script.write_text(s)
+        num = self.p.dd("reserve").stdout.strip()
+        self.assertEqual(num, "0002")
+        refs = git(self.p.root, "for-each-ref", "--format=%(refname)", "refs/notes/design-docs/records/").stdout
+        self.assertIn("refs/notes/design-docs/records/0002", refs)
+
+    def test_merge_driver_resolves_conflicts_inside_generated_blocks_cleanly(self):
+        # Wire up the built-in merge driver for docs/design/*.md
+        git(self.p.root, "config", "merge.design-docs.driver",
+            f"{PY} {self.p.script} merge-driver %O %A %B")
+        (self.p.root / ".gitattributes").write_text("docs/design/*.md merge=design-docs\n")
+        git(self.p.root, "add", "-A")
+        git(self.p.root, "commit", "-q", "--no-verify", "-m", "base")
+
+        # Branch A adds 0002 amending 0001 and syncs (modifies README.md + 0001 header)
+        git(self.p.root, "checkout", "-q", "-b", "branch-a")
+        self.p.record("0002", "from-a", extra='amends: ["0001 (branch a)"]\n')
+        self.p.sync()
+        git(self.p.root, "add", "-A")
+        git(self.p.root, "commit", "-q", "--no-verify", "-m", "add 0002")
+
+        # Branch B (from main) adds 0003 amending 0001 and syncs (modifies same lines in README.md + 0001 header)
+        git(self.p.root, "checkout", "-q", "main")
+        git(self.p.root, "checkout", "-q", "-b", "branch-b")
+        self.p.record("0003", "from-b", extra='amends: ["0001 (branch b)"]\n')
+        self.p.sync()
+        git(self.p.root, "add", "-A")
+        git(self.p.root, "commit", "-q", "--no-verify", "-m", "add 0003")
+
+        # Merging branch-a into branch-b succeeds with zero conflicts!
+        merged = run("git", "-c", "user.name=t", "-c", "user.email=t@localhost",
+                     "merge", "--no-edit", "branch-a", cwd=self.p.root, check=False)
+        self.assertEqual(merged.returncode, 0, merged.stdout + merged.stderr)
+        self.p.sync()
+        self.assertClean()
+        first = (self.p.design / "0001-record-design-decisions.md").read_text()
+        self.assertIn("[0002](0002-from-a.md)", first)
+        self.assertIn("[0003](0003-from-b.md)", first)
 
 
 if __name__ == "__main__":

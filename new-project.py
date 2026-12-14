@@ -11,9 +11,10 @@ The slug comes from the name when you don't give one. List the area that covers 
 record, about this setup itself, goes under it. Without --area you get Core and Operations.
 
 It creates docs/design/ (the overview, a page per area, the index, the first record and the templates) and
-scripts/design_docs.py, adds the design-decisions section to CLAUDE.md (creating it if needed) and to AGENTS.md if
-there is one, installs a git pre-commit hook that runs the check (unless --no-hook, or a hook is already there),
-writes a GitHub Actions workflow with --ci github, then generates the index and runs the check.
+scripts/design_docs.py, adds the design-decisions section to AGENTS.md (creating it if needed) and points CLAUDE.md
+at @AGENTS.md, installs a git pre-commit hook that runs the check (unless --no-hook, or a hook is already there;
+use --tracked-hook for a repo-tracked .githooks/pre-commit), writes a GitHub Actions workflow with --ci github, then
+generates the index and runs the check.
 It never overwrites: it stops if docs/design/ already has files or scripts/design_docs.py exists.
 Needs Python 3.9 or later, and git for the hook.
 """
@@ -34,6 +35,10 @@ HOOK = """#!/bin/sh
 # Keep the design docs in step (design-docs-as-code): generated parts current, links and rules intact.
 python3 scripts/design_docs.py check || exit 1
 """
+FIRST_RULE = (
+    "- **Changes to how an area works update its Rules today in the same commit, and real decisions carry a "
+    "record.** Why: [0001](0001-record-design-decisions.md). Test: `scripts/design_docs.py::check`."
+)
 WORKFLOW = """name: design docs
 on: [push, pull_request]
 jobs:
@@ -41,8 +46,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
       - run: python3 scripts/design_docs.py check
 """
 
@@ -77,13 +80,27 @@ def add_section(path: Path, template: str) -> str:
     return f"added the design-decisions section to the end of {path.name}"
 
 
-def install_hook(target: Path) -> str:
+def add_claude_pointer(path: Path, template: str) -> str:
+    if not path.exists():
+        path.write_text(template)
+        return f"created {path.name} (points at @AGENTS.md)"
+    text = path.read_text()
+    if SECTION in text or "@AGENTS.md" in text:
+        return f"{path.name} already references design decisions; left it as it is"
+    path.write_text(text.rstrip("\n") + "\n\n@AGENTS.md\n")
+    return f"added @AGENTS.md pointer to the end of {path.name}"
+
+
+def install_hook(target: Path, tracked: bool = False) -> str:
     res = subprocess.run(["git", "-C", str(target), "rev-parse", "--git-path", "hooks"], capture_output=True,
                          text=True)
     if res.returncode:
         return "no pre-commit hook: not a git repository yet (after git init, run new-project.py's HOOK lines)"
-    hooks = Path(res.stdout.strip())
-    hooks = hooks if hooks.is_absolute() else target / hooks
+    if tracked:
+        hooks = target / ".githooks"
+    else:
+        hooks = Path(res.stdout.strip())
+        hooks = hooks if hooks.is_absolute() else target / hooks
     hook = hooks / "pre-commit"
     if hook.exists():
         if "design_docs.py" in hook.read_text(errors="ignore"):
@@ -93,6 +110,9 @@ def install_hook(target: Path) -> str:
     hooks.mkdir(parents=True, exist_ok=True)
     hook.write_text(HOOK)
     hook.chmod(0o755)
+    if tracked:
+        subprocess.run(["git", "-C", str(target), "config", "core.hooksPath", ".githooks"], check=True)
+        return "installed tracked pre-commit hook (.githooks/pre-commit) and set core.hooksPath"
     return f"installed a pre-commit hook that runs the check ({hook.relative_to(target)})"
 
 
@@ -102,6 +122,8 @@ def main() -> int:
     ap.add_argument("--name", required=True, help="the project's name, as people say it")
     ap.add_argument("--area", action="append", default=[], help='"Name", "Name: what\'s in it" or "Name=slug: ..."')
     ap.add_argument("--no-hook", action="store_true", help="don't install the git pre-commit hook")
+    ap.add_argument("--tracked-hook", action="store_true",
+                    help="install the hook at .githooks/pre-commit and set git core.hooksPath")
     ap.add_argument("--ci", choices=["github"], help="also write a CI workflow that runs the check")
     args = ap.parse_args()
 
@@ -133,20 +155,25 @@ def main() -> int:
     for name in ("README.md", "architecture.md", "0001-record-design-decisions.md"):
         (design / name).write_text(fill((KIT / "docs/design" / name).read_text(), values))
     area_template = (KIT / "docs/design/templates/area.md").read_text()
-    for a in areas:
+    for i, a in enumerate(areas):
         scope = a["scope"] or "… (what this area covers)"
-        (design / a["page"]).write_text(fill(area_template, {"AREA": a["name"], "DATE": today, "SCOPE": scope}))
+        page_text = fill(area_template, {"AREA": a["name"], "DATE": today, "SCOPE": scope})
+        if i == len(areas) - 1:
+            page_text = page_text.replace("- _None yet._", FIRST_RULE, 1)
+        (design / a["page"]).write_text(page_text)
 
     script.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(KIT / "scripts/design_docs.py", script)
     script.chmod(0o755)
 
-    agent_template = fill((KIT / "CLAUDE.md").read_text(), values)
-    notes = [add_section(target / "CLAUDE.md", agent_template)]
-    if (target / "AGENTS.md").exists():
-        notes.append(add_section(target / "AGENTS.md", agent_template))
+    agents_template = fill((KIT / "AGENTS.md").read_text(), values)
+    claude_template = fill((KIT / "CLAUDE.md").read_text(), values)
+    notes = [
+        add_section(target / "AGENTS.md", agents_template),
+        add_claude_pointer(target / "CLAUDE.md", claude_template),
+    ]
     if not args.no_hook:
-        notes.append(install_hook(target))
+        notes.append(install_hook(target, tracked=args.tracked_hook))
     if args.ci == "github":
         workflow = target / ".github" / "workflows" / "design-docs.yml"
         if workflow.exists():

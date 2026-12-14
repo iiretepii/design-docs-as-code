@@ -37,19 +37,20 @@ git clone https://github.com/iiretepii/design-docs-as-code.git
 python3 design-docs-as-code/new-project.py ~/Developer/my-project --name "My Project" --area "Core: the main features" --area "Operations: hosting, deploys, tooling, tests and these docs"
 ```
 
-Each `--area` is `Name`, `Name: what's in it`, or `Name=slug: what's in it`; its page is `architecture-<slug>.md`. List the area that covers tooling and docs last, because the first record, about this setup itself, goes under it. Without `--area` you get Core and Operations. Add `--ci github` for a GitHub Actions workflow that runs the check, and `--no-hook` to skip the git hook.
+Each `--area` is `Name`, `Name: what's in it`, or `Name=slug: what's in it`; its page is `architecture-<slug>.md`. List the area that covers tooling and docs last, because the first record, about this setup itself, goes under it (with its first rule already in `Rules today`). Without `--area` you get Core and Operations. Add `--ci github` for a GitHub Actions workflow that runs the check, `--tracked-hook` for a repo-tracked `.githooks/pre-commit`, and `--no-hook` to skip the git hook.
 
 It creates:
 
 ```
 my-project/
-├── CLAUDE.md                        the rules for AI agents (added to the end if the file exists; AGENTS.md too)
-├── .git/hooks/pre-commit            runs the check before every commit (left alone if a hook exists)
-├── scripts/design_docs.py           generates, checks, and claims numbers
+├── AGENTS.md                        the rules for AI agents (canonical; added to the end if the file exists)
+├── CLAUDE.md                        points Claude Code at @AGENTS.md (no duplicated rules)
+├── .git/hooks/pre-commit            runs the check before every commit (or .githooks/ with --tracked-hook)
+├── scripts/design_docs.py           generates, checks, pulls context, and claims numbers
 └── docs/design/
     ├── README.md                    the index: plans, then records by area (generated)
     ├── architecture.md              the overview, with a row per area
-    ├── architecture-core.md         one page per area: Rules today, components, data, records
+    ├── architecture-core.md         one page per area: Rules today, components, data (optional paths: front matter)
     ├── architecture-operations.md
     ├── 0001-record-design-decisions.md   the first record: this setup
     └── templates/
@@ -68,24 +69,24 @@ Three layers, each with one job:
 2. **Decision records say why.** One decision each, with its context, the alternatives and the consequences. They're history: a changed decision is a new record that amends or supersedes the old one, and the old one's text isn't touched.
 3. **Checks and tests hold it.** Each record names what enforces it, and the check runs before every commit.
 
-Everything that points from one document to another is **generated** from the records' front matter:
+Everything that points from one document to another is **generated** from the front matter:
 
 - each record's header, including "amended by" and "superseded by";
-- the index;
+- the index (grouped by area, with superseded and rejected at the end);
 - the plans list;
-- each area's list of records.
+- path-scoped `.claude/rules/design-<area>.md` pointers when an area page declares `paths:`.
 
-Nobody edits those by hand, so they can't drift.
+Nobody edits those by hand, so they can't drift. Area pages no longer duplicate the records table: they stay focused on `Rules today`, components and data, and link to the index in `README.md`.
 
 | File | What it holds | When it changes |
 |---|---|---|
-| `docs/design/architecture-<area>.md` | One area as it is today: Rules today, components, data, its records (generated) | With every change to a rule, part or table of the area |
+| `docs/design/architecture-<area>.md` | One area as it is today: optional `paths:`, Rules today, components, data | With every change to a rule, part or table of the area |
 | `docs/design/NNNN-short-title.md` | One decision: front matter, then context, decision, alternatives, consequences | Written once. Later only its status, "The owner's calls" or "As built" |
 | `docs/design/README.md` | The plans and the index (generated), and how to change the design | By sync |
 | `docs/design/architecture.md` | The overview: what the system is, its areas, the diagram, how data moves between areas | Only when the areas or the flow between them change |
 | `docs/design/plan-<name>.md` | The phased build of one big change, with the owner's calls | While it's built |
-| `CLAUDE.md` / `AGENTS.md` | The rules, for AI agents, read at the start of every session | When the rules change |
-| `scripts/design_docs.py` | The check, sync, and claiming numbers | Rarely; its settings are at the top |
+| `AGENTS.md` / `CLAUDE.md` | The rules, for AI agents (single-sourced in `AGENTS.md`; `CLAUDE.md` imports `@AGENTS.md`) | When the rules change |
+| `scripts/design_docs.py` | The check, sync, context lookup, merge driver, and claiming numbers | Rarely; its settings are at the top |
 
 ## Rules today
 
@@ -95,13 +96,14 @@ The part of an area page that matters most:
 ## Rules today
 
 - **A session with no update for 6 hours is closed as interrupted when a new one starts.** Why: [0015](0015-session-timeouts.md). Test: `tests/test_sessions.py::test_stale_session_closes`.
-- **Lists sort by the name people gave things, then by the date they were added.** Why: [0042](0042-names-first.md).
+- **Lists sort by the name people gave things, then by the date they were added.** Call (2026-12-14): owner preference ("always alphabetical first"). Test: `tests/test_lists.py::test_sort_order`.
 ```
 
 - **One line per rule,** stated as the rule, not as history. "Sessions close after 6 hours", not "0015 said 8 hours, but 0031 changed it".
-- **Each line cites the record in effect.** The check fails a line that cites a superseded record, so the line moves forward when the decision does.
-- **A test where one fits,** written as `Test:` and a path, with `::name` if you like. The check fails when the file or name doesn't exist.
-- **Small calls go here too:** an order, a colour or a label. One line stops an agent undoing it, and it costs no record.
+- **Each line cites the accepted record in effect.** The check fails a line that cites a Proposed, Superseded or Rejected record, or an Accepted record that was amended by a newer record not cited on that line—forcing the live rule to move forward with the decision.
+- **Every accepted record appears here** (unless its front matter explicitly sets `rule: "none (<reason>)"`, e.g. for a one-time migration). An agent can't silently forget to update `Rules today`.
+- **A test where one fits,** written as `Test:` and a path, with `::name` if you like. The check fails when the file or name doesn't exist (ignoring commented-out lines).
+- **Small calls go here too:** an order, a colour or a label. Tag them `Call (YYYY-MM-DD): <reason>` so they cost no record, carry provenance for future agents, and stand out in code review.
 
 ## A decision record
 
@@ -130,7 +132,8 @@ In the context of …, facing …, we decided … and not …, to achieve …, a
 - **The first paragraph is a Y-statement:** the context, the concern, the choice, what it wasn't, what it gains and what it costs, in one sentence. An agent can stop reading there.
 - **Links are written only on the newer record:** `builds-on`, `amends`, `supersedes`, and `related` for anything looser. A note in brackets says what it changed: `"0004 (the retry limit)"`. Sync shows each link and its note on both records: "Amends: 0004 (the retry limit)" on this one, and "Accepted (amended by 0009: the retry limit)" on the other. Record numbers are quoted, so any YAML reader keeps the leading zeros.
 - **`status`** is the record's own: Proposed, Accepted or Rejected, with a note in brackets if needed. "Superseded by" and "amended by" are worked out from the records that supersede or amend it, and only once those are Accepted. A proposal changes nothing until it's accepted.
-- **`enforced-by`** names what fails when the decision is broken: a test (`tests/test_x.py::test_y`), a check or a hook, or `review` when nothing can check it. It's needed once the record is Accepted, and the check confirms the file and name exist.
+- **`enforced-by`** names what fails when the decision is broken: a test (`tests/test_x.py::test_y`), a check or a hook, or `"review (<why untestable>)"` when nothing can check it (bare `"review"` fails on new records so agents can't silently skip tests). It's needed once the record is Accepted, and the check confirms the file and symbol exist in uncommented code.
+- **`rule`** is omitted when the record is cited in `Rules today`. Set `rule: "none (<reason>)"` only when an accepted record adds no ongoing rule (such as a one-time migration).
 - **Under 600 words,** not counting the owner's calls or "As built". The research goes in the plan, or a notes file the record links.
 - **Sections added later,** when they apply: "The owner's calls (date)", in the owner's words, and "As built (date)", saying what was built and what differs.
 
@@ -144,10 +147,18 @@ python3 scripts/design_docs.py new "Use SQLite for local storage" --area core
 
 This claims the next number and writes `docs/design/NNNN-use-sqlite-for-local-storage.md` from the template.
 
-- **How a claim works:** it's a git ref, `refs/design-docs/records/NNNN`, created only if it doesn't exist yet. Git refs are shared by every worktree of a clone, so two agents on one machine can't take the same number.
-- **With `--remote origin`,** or `RESERVE_REMOTE = "origin"` at the top of the script, the claim is also pushed, with `--force-with-lease` set so it fails if someone else has the number. That covers agents working from other clones and cloud agents. The remote has to accept refs outside branches and tags. A plain bare repository does, and the kit's tests use one; check your host before relying on it. These refs aren't fetched by a normal `git fetch`, so they don't clutter anyone's branches.
-- **A claim made offline** with `--local`, when `RESERVE_REMOTE` is set, lives only in your clone. Push its ref with the commit that adds the record, `git push origin main refs/design-docs/records/NNNN`, or another clone can take the number; `new` reminds you.
-- **The check fails on two files with one number** anyway: the backstop for work done without the script. `python3 scripts/design_docs.py renumber docs/design/NNNN-title.md` moves one of them to the next free number. It updates links that name the file and lists the other places that mention the old number, since only a person can tell which record those mean.
+- **How a claim works:** it's a git ref, `<RESERVE_REF_PREFIX>/records/NNNN` (default `refs/design-docs/records/NNNN`), created only if it doesn't exist yet. Git refs are shared by every worktree of a clone, so two agents on one machine can't take the same number.
+- **With `--remote origin`,** or `RESERVE_REMOTE = "origin"` at the top of the script, the claim is also pushed, with `--force-with-lease` set so it fails if someone else has the number. That covers agents working from other clones and cloud agents. If your git host restricts custom top-level refs, set `RESERVE_REF_PREFIX = "refs/notes/design-docs"`. These refs aren't fetched by a normal `git fetch`, so they don't clutter anyone's branches.
+- **Offline or sandboxed agents** can use `new --draft` to write `docs/design/draft-<slug>.md` without claiming a number, validate with `check --allow-drafts`, and run `python3 scripts/design_docs.py finalize docs/design/draft-<slug>.md` to claim the real number before merging. Or claim locally with `--local` and push the ref with the commit (`git push origin main refs/design-docs/records/NNNN`); `new` reminds you.
+- **The check fails on two files with one number** anyway: the backstop for work done without the script. `python3 scripts/design_docs.py renumber docs/design/NNNN-title.md` moves one of them to the next free number, updates links (both label and target), runs `sync`, and lists any remaining ambiguous bare-number mentions.
+- **Parallel PRs and merge conflicts in generated blocks:** configure the built-in git merge driver so concurrent branches touching the same area merge cleanly without stalling on `README.md` or record headers:
+
+  ```bash
+  git config merge.design-docs.driver "python3 scripts/design_docs.py merge-driver %O %A %B"
+  echo "docs/design/*.md merge=design-docs" >> .gitattributes
+  ```
+
+  Then run `python3 scripts/design_docs.py sync` after merging to regenerate exact blocks.
 - **Other numbered files** work the same way. Add a kind to `NUMBERED` at the top of the script, for example `"migrations": ("app/sql/[0-9][0-9][0-9]_*.sql", 3)`. `python3 scripts/design_docs.py reserve migrations` then claims the next migration number, and the check fails on a repeated one.
 
 ## The rules
@@ -176,28 +187,30 @@ A change too big for one record goes through these steps:
 
 ## How agents follow it
 
-- **`CLAUDE.md`** (and `AGENTS.md` for other agents) carries the rules in a few lines: read the area's Rules today first, change it in the same commit, claim numbers, records are history, raise conflicts, plan big changes. Keep the file short and let it point at the docs: agents follow a short file better than a long one.
-  - **Conventions live on the area pages,** not in `CLAUDE.md`. The template's has a table of which page to read for which work, and a few **hard lines**: the rules that hold everywhere and cost most when broken. Each hard line is also a rule on its page, with a test. In the project the kit came from, moving the conventions out halved the file, to about 1,000 words.
-- **The area pages** are what an agent reads before a change. Rules today are short enough to read whole.
-- **The citations in code** tell an agent which records apply to what it's changing.
-- **The pre-commit hook and CI** catch what an agent forgets: a missed sync, a rule citing an old record, a test that was renamed, a number taken twice.
-- **Optional:** where your agent supports instructions scoped to paths (Claude Code's `.claude/rules/` files with `paths:`), point each area's code at its page, so reading the code loads a reminder to read the area's rules. Point, don't copy: a file that says "read Rules today in `architecture-<area>.md`" and repeats only the area's hard line can't drift from the page.
+- **`AGENTS.md`** (with `CLAUDE.md` importing `@AGENTS.md`) carries the rules in one place: read the area's Rules today first, change it in the same commit, claim numbers, records are history, raise conflicts, plan big changes. Keep the file short and let it point at the docs: agents follow a short file better than a long one.
+  - **Conventions live on the area pages,** not in `AGENTS.md`. The template's has a table of which page to read for which work, and a few **hard lines**: the rules that hold everywhere and cost most when broken. Each hard line is also a rule on its page, with a test. In the project the kit came from, moving the conventions out halved the file, to about 1,000 words.
+- **Path-scoped context (`paths:` + `context`):** add optional `paths: ["src/billing/**"]` front matter to an area page. Then:
+  - `python3 scripts/design_docs.py context <files...>` (or `--diff main`, `--json`) gives an agent only the matching area's `Rules today`, Y-statements of `ADR NNNN` cited in those files, and decisions pinned by those test files;
+  - `python3 scripts/design_docs.py sync` automatically generates `.claude/rules/design-<area>.md` pointing Claude Code at the area page (pointing, never copying, so it can't drift).
+- **The citations in code** (`ADR 0009`, `ADR-0009`, or `ADRs 0009, 0014`) tell an agent which records apply to what it's changing.
+- **The pre-commit hook and CI** catch what an agent forgets: a missed sync, an orphaned accepted record, a rule citing an amended/proposed/superseded record, bare `"review"` enforcement, a test that was renamed or commented out, or a number taken twice.
+- **Human review alignment (`check --diff main`):** prints the areas and cited ADRs touched by the diff alongside every newly added `Call (...)`, `rule: none (...)`, and `review (...)` justification—the exact lines a human reviewer should inspect.
 
 ## Keep it checked
 
 `python3 scripts/design_docs.py check` exits 1 and lists the problems. It checks that:
 
 - every record has front matter with a known status, a date and an area, and its title line has its own number;
-- every link in front matter names a record that exists, and nothing amends or supersedes a rejected record;
-- no two records, or two files of any kind in `NUMBERED`, share a number;
-- the generated parts (headers, index, plans, area lists) are what sync would write;
-- every area page is linked from the overview, links back, and has Rules today; every rule cites a record in effect, and its tests exist;
-- each record from `STRICT_FROM` on is at most 600 words with a title of 160 characters or fewer, and an accepted one names an `enforced-by` that exists;
-- every plan has a known status and its records exist;
+- every link in front matter names a record that exists, nothing amends or supersedes a rejected record, nothing both amends and supersedes the same record, and `supersedes` has no cycles;
+- no two records, or two files of any kind in `NUMBERED`, share a number, and no unfinalized `draft-*.md` records remain (unless `--allow-drafts`);
+- the generated parts (headers, index, plans, and `.claude/rules/` pointers) are what sync would write;
+- every area page is linked from the overview, links back, and has Rules today; every rule cites an accepted record in effect (including any active amending records) or a dated `Call (YYYY-MM-DD): <reason>`, and its tests exist in uncommented code;
+- each record from `STRICT_FROM` on is at most 600 words with a title of 160 characters or fewer; an accepted one names a real `enforced-by` (or `"review (<reason>)"`) and is cited in `Rules today` (or sets `rule: "none (<reason>)"`);
+- every plan has a known status, valid date, and existing records, and a finished plan lists no Proposed records;
 - every link between the docs resolves;
-- every `ADR NNNN` cited in tracked files exists.
+- every `ADR NNNN` cited in tracked or untracked non-ignored files exists.
 
-It warns, without failing, when an area page or the overview passes 4,000 words, or code cites a superseded record. Rules today are what fill a page, so split the area rather than trim its rules. When it passes, it counts the rules and how many name no test; `check --untested` lists those, the first place to look for a rule that guards something and isn't pinned. It doesn't judge whether a rule is right, or which area something belongs to: those are for review.
+It warns, without failing, when an area page or the overview passes 4,000 words, an accepted record accumulates 3 or more amendments (prompting a consolidating `supersedes` record), an open plan has no Proposed records left, or code cites a proposed, superseded or rejected record. Rules today are what fill a page, so split the area rather than trim its rules. When it passes, it counts test-enforced vs review-only records, rules, and rules without a test; `check --untested` lists untested rules, `check --diff <base>` prints a human-review alignment summary, and `--json` emits structured output.
 
 Run it wherever the project runs its checks:
 

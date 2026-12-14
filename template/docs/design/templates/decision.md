@@ -3,6 +3,7 @@ status: Proposed
 date: YYYY-MM-DD
 area: <area>
 # summary: "a fuller line for the index, when the title isn't enough (160 characters at most)"
+# rule: "none (only when an accepted decision sets no ongoing rule in Rules today)"
 builds-on: []
 amends: []
 supersedes: []
@@ -40,7 +41,9 @@ Front matter:
   in brackets: ["0003 (the retry limit)"]. The links are written only here, on the newer record: sync shows them,
   notes and all, in the other records' headers and the index.
 - enforced-by: what fails when the decision is broken. A test ("tests/test_x.py::test_y"), a check or a hook
-  ("scripts/check_x.sh"), or "review" when nothing can check it. Needed once the record is Accepted.
+  ("scripts/check_x.sh"), or "review (<why untestable>)" when nothing can check it. Needed once Accepted.
+- rule: omit when this record is cited in its area's Rules today. Set "none (<reason>)" only when an accepted
+  decision sets no ongoing rule (e.g. a one-time migration).
 
 Keep the record under 600 words: the research goes in the plan or a notes file it links. The rule this decision
 sets goes on the area page's Rules today, in the same commit.
