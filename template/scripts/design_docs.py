@@ -68,7 +68,8 @@ SKIP_CITATIONS_IN = ("docs/design/",)       # paths whose citations aren't check
 # -------------------------------------------------------------------------------------------------------------------
 
 OWN_STATUSES = ("Proposed", "Accepted", "Rejected")
-IN_EFFECT = ("proposed", "accepted")       # active records: listed under their area, allowed in Rules today and code
+IN_EFFECT = ("proposed", "accepted")       # allowed in Rules today and code citations: not superseded or rejected
+ENDED = ("superseded", "rejected")          # listed last in the index, whatever IN_EFFECT allows
 PLAN_STATUSES = ("proposed", "open", "on-hold", "finished")
 PLAN_GROUPS = (("open", "Open"), ("proposed", "Proposed, not started"), ("on-hold", "On hold"),
                ("finished", "Finished"))
@@ -505,11 +506,11 @@ class Model:
 
     def index_block(self) -> str:
         parts = []
-        old = [r for r in self.records.values() if self.state(r) not in IN_EFFECT]
+        old = [r for r in self.records.values() if self.state(r) in ENDED]
         for a in self.areas:
-            rows = [r for r in self.records.values() if r.area == a.slug and self.state(r) in IN_EFFECT]
+            rows = [r for r in self.records.values() if r.area == a.slug and self.state(r) not in ENDED]
             parts.append(f"### {a.name}\n\nHow it works: [{a.page}]({a.page}).\n\n{self.table(rows)}\n")
-        loose = [r for r in self.records.values() if r.area not in self.area_by_slug and self.state(r) in IN_EFFECT]
+        loose = [r for r in self.records.values() if r.area not in self.area_by_slug and self.state(r) not in ENDED]
         if loose:
             parts.append(f"### No area\n\n{self.table(loose)}\n")
         parts.append(f"### {LAST_SECTION}\n\n{self.table(old)}\n")
@@ -534,8 +535,8 @@ class Model:
         return line
 
     def area_block(self, a: Area) -> str:
-        rows = [r for r in self.records.values() if r.area == a.slug and self.state(r) in IN_EFFECT]
-        old = [r for r in self.records.values() if r.area == a.slug and self.state(r) not in IN_EFFECT]
+        rows = [r for r in self.records.values() if r.area == a.slug and self.state(r) not in ENDED]
+        old = [r for r in self.records.values() if r.area == a.slug and self.state(r) in ENDED]
         text = self.table(rows)
         if old:
             text += "\n\nSuperseded or rejected: " + ", ".join(self.link(r.num) for r in old) + "."

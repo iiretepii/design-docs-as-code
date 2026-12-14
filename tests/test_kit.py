@@ -722,6 +722,17 @@ class AlignmentAndFixes(Base):
         self.assertFalse(any("0002" in e for e in errors), errors)
         self.assertFalse(any("ADR 0002" in w for w in warnings), warnings)
 
+    def test_a_proposed_record_stays_under_its_area_when_only_accepted_ones_may_be_cited(self):
+        # IN_EFFECT says what may be cited; it doesn't decide where the index lists a record.
+        self.p.script.write_text(self.p.script.read_text().replace(
+            'IN_EFFECT = ("proposed", "accepted")', 'IN_EFFECT = ("accepted",)'))
+        self.p.record("0002", "not-built-yet", status="Proposed", enforced="", rule="")
+        self.p.sync()
+        readme = (self.p.design / "README.md").read_text()
+        ended = readme.split("### Superseded and rejected", 1)[1]
+        self.assertIn("0002", readme.split("### Superseded and rejected", 1)[0])
+        self.assertNotIn("0002", ended)
+
     def test_accepted_record_must_appear_in_rules_today_or_declare_rule_none(self):
         self.p.record("0002", "orphan", rule="")
         self.p.record("0003", "one-off", rule='"none (one-time migration)"')
