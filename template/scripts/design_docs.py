@@ -234,6 +234,12 @@ def strip_blocks(text: str) -> str:
 
 # ---- The model -----------------------------------------------------------------------------------------------------
 
+def _capital(name: str) -> str:
+    """An area's name heads its section of the index, so it starts with a capital: a page titled "Architecture: the
+    server" is "The server". A first word with capitals of its own, like "iOS", stays as it is."""
+    return name[:1].upper() + name[1:] if name.split(" ", 1)[0].islower() else name
+
+
 class Area:
     def __init__(self, slug: str, page: str, name: str):
         self.slug, self.page, self.name = slug, page, name
@@ -311,7 +317,7 @@ class Model:
             if p.exists():
                 h = re.search(r"^# (?:Architecture: )?(.+)$", read(p), re.M)
                 name = h.group(1).strip() if h else slug
-            self.areas.append(Area(slug, page, name))
+            self.areas.append(Area(slug, page, _capital(name)))
         self.area_by_slug = {a.slug: a for a in self.areas}
         self.amended_by: dict[str, list[str]] = {n: [] for n in self.records}
         self.superseded_by: dict[str, list[str]] = {n: [] for n in self.records}
@@ -935,12 +941,13 @@ def _section(text: str, heading: str) -> tuple[int, int] | None:
 
 def _own_status(v1: str) -> str:
     """The record's own status from an old status line. "Superseded" and "amended by" are worked out now, so a
-    status that names its amendments keeps only its first word."""
+    status that names its amendments, or a part superseded ("Accepted; its hosting superseded by 0020", which
+    becomes an amendment), keeps only its first word."""
     v = _unlink(v1).strip()
     word = first_word(v)
     if word == "Superseded":
         return "Accepted"
-    if "amended by" in v.lower():
+    if "amended by" in v.lower() or "superseded by" in v.lower():
         return word
     note = v[v.find(word) + len(word):].strip()
     colon = note.startswith(":")
@@ -1038,7 +1045,10 @@ def adopt(root: Path) -> None:
                 found[x] = found.get(x) or note
         return list(found.items())
 
-    superseded_by = {n: [x for x, _ in mentions(n, "Superseded by")] for n in old}
+    # A status that starts with "Superseded" says the whole record was replaced. "Superseded by" later in a status,
+    # as in "Accepted; its hosting superseded by 0020", replaced a part: the record stays in effect, amended.
+    whole = {n for n in old if first_word(_unlink(statuses[n][0] or statuses[n][1]).strip()) == "Superseded"}
+    superseded_by = {n: [x for x, _ in mentions(n, "Superseded by")] if n in whole else [] for n in old}
     partial = []
     for n, o in old.items():
         # "Supersedes" where the older record doesn't name this one as its successor replaced only a part of it.
@@ -1056,17 +1066,24 @@ def adopt(root: Path) -> None:
         report.append(f"{len(partial)} 'Supersedes' lines became amends, because the older record stayed in effect: "
                       + ", ".join(partial))
     added = from_status = 0
+    part_of = []
     for n in old:
         for key, phrase in (("supersedes", "Superseded by"), ("amends", "amended by")):
             for x, note in mentions(n, phrase):
                 if x not in fwd or x == n:
                     continue
-                if n not in fwd[x][key]:
-                    fwd[x][key].append(n)
+                k = key if key == "amends" or n in whole else "amends"
+                if k != key and f"{x}→{n}" not in partial + part_of:
+                    part_of.append(f"{x}→{n}")
+                if n not in fwd[x][k]:
+                    fwd[x][k].append(n)
                     added += 1
-                if note and not notes.get((x, key, n)):
-                    notes[(x, key, n)] = note
+                if note and not notes.get((x, k, n)):
+                    notes[(x, k, n)] = note
                     from_status += 1
+    if part_of:
+        report.append(f"{len(part_of)} statuses said only a part was superseded, so the newer record amends the "
+                      "older one: " + ", ".join(part_of))
     if added:
         report.append(f"{added} links that only the older record's status or index row named were added to the "
                       "newer record's front matter")
@@ -1096,13 +1113,14 @@ def adopt(root: Path) -> None:
         report.append(f"no area could be worked out for {', '.join(unplaced)}; they were put under {fallback!r}: "
                       "check them")
 
-    odd, summaries = [], 0
+    odd, summaries, dates = [], 0, []
     for n, o in old.items():
         status = _own_status(o["header"].get("Status", "Accepted"))
         if first_word(status) not in OWN_STATUSES:
             odd.append(f"{n} ({status})")
         date = re.search(r"\d{4}-\d{2}-\d{2}", o["header"].get("Date", ""))
         front = {"status": status, "date": date.group(0) if date else today, "area": area_of[n]}
+        dates.append(front["date"])
         title = rows.get(n, {}).get("title", "")
         if title and title != o["title"]:
             front["summary"] = title
@@ -1173,15 +1191,23 @@ def adopt(root: Path) -> None:
         text = text[: h.start()] + rules + text[h.start():] if h else text.rstrip("\n") + "\n\n" + rules
         write(p, text)
 
-    # Records written before today keep their length and needn't name what enforces them.
+    # The records converted here keep their length and needn't name what enforces them, even one written today:
+    # the rules apply from the day after the newest of them.
     script = root / "scripts" / "design_docs.py"
-    if script.exists():
+    if script.exists() and old:
+        valid = []
+        for x in dates:
+            try:
+                valid.append(datetime.date.fromisoformat(x))
+            except ValueError:
+                pass
+        strict = (max(valid or [datetime.date.today()]) + datetime.timedelta(days=1)).isoformat()
         s = read(script)
-        s2 = re.sub(r'^STRICT_FROM = "[^"]*"', f'STRICT_FROM = "{today}"', s, count=1, flags=re.M)
+        s2 = re.sub(r'^STRICT_FROM = "[^"]*"', f'STRICT_FROM = "{strict}"', s, count=1, flags=re.M)
         if s2 != s:
             write(script, s2)
-            report.append(f"scripts/design_docs.py: STRICT_FROM is {today}, so the length, title and enforced-by "
-                          "rules apply to records from today")
+            report.append(f"scripts/design_docs.py: STRICT_FROM is {strict}, the day after the newest record "
+                          "converted, so the length, title and enforced-by rules apply to records from then")
 
     changed = sync(root)
     report.append(f"sync rewrote {len(changed)} files")

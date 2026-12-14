@@ -241,10 +241,10 @@ python3 my-project/scripts/design_docs.py adopt
    - "Superseded by" and "amended by", whether the record's own status said so or only the index did, become links on the newer record.
    - What each link changed is kept as its note: from the newer record's link line ("Amends: 0034 (the period buttons)") or, failing that, the older record's status ("the floor amended by 0125").
    - "Will amend", "Will supersede", "Informs" and similar fields become `amends`, `supersedes` or `related`.
-   - A "Supersedes" whose older record stayed in effect becomes `amends`.
+   - A "Supersedes" whose older record stayed in effect becomes `amends`. So does a "superseded by" in a status that starts with Accepted: "Accepted; its hosting superseded by 0020" means 0020 amends it.
 2. **The plans** get front matter from the old Plans lists.
 3. **The README's plans and index** become generated blocks. The text around them stays.
-4. **Each area page** gets an empty Rules today. `STRICT_FROM` is set to the day you adopt, so older records keep their length and needn't name what enforces them.
+4. **Each area page** gets an empty Rules today. `STRICT_FROM` is set to the day after the newest record converted, so those records, even one written that day, keep their length and needn't name what enforces them.
 
 Then `git diff` shows every change. Three things are left to do by hand:
 

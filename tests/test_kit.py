@@ -349,6 +349,21 @@ class Plans(Base):
         self.assertError("status 'someday' isn't one of")
 
 
+class Areas(Base):
+    def test_an_area_name_starts_with_a_capital_unless_its_first_word_has_its_own(self):
+        for slug, title in (("core", "the core"), ("operations", "iOS and tooling")):
+            page = self.p.design / f"architecture-{slug}.md"
+            page.write_text(re.sub(r"^# Architecture: .*$", f"# Architecture: {title}", page.read_text(), count=1,
+                                   flags=re.M))
+        self.p.record("0002", "use-postgres")
+        self.p.sync()
+        self.assertClean()
+        readme = (self.p.design / "README.md").read_text()
+        self.assertIn("### The core\n", readme)
+        self.assertIn("### iOS and tooling\n", readme)
+        self.assertIn("- **Area:** [The core](architecture-core.md)", (self.p.design / "0002-use-postgres.md").read_text())
+
+
 
 class OldStatusLines(unittest.TestCase):
     """adopt reads who amended or superseded a record from the old status lines, whose shapes vary."""
@@ -512,8 +527,92 @@ class Adopt(unittest.TestCase):
             self.assertIn("Each record is listed once.", readme)
             self.assertEqual(len(re.findall(r"BEGIN GENERATED (plans|index)", readme)), 2)
             self.assertIn("## Rules today", (d / "architecture-core.md").read_text())
-            today = datetime.date.today().isoformat()
-            self.assertIn(f'STRICT_FROM = "{today}"', (root / "scripts" / "design_docs.py").read_text())
+            # the rules apply from the day after the newest record converted (0005, 2026-11-05)
+            self.assertIn('STRICT_FROM = "2026-11-06"', (root / "scripts" / "design_docs.py").read_text())
+
+    def test_a_part_superseded_in_a_status_leaves_the_record_in_effect(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rows = ("| [0001](0001-first.md) | First | Accepted (amended by 0002) |\n"
+                    "| [0002](0002-second.md) | Second | Accepted |\n"
+                    "| [0003](0003-third.md) | Third | Accepted |\n"
+                    "| [0004](0004-fourth.md) | Fourth | Accepted |\n")
+            d = old_project(root, rows, {
+                # The newer record says "Supersedes" too.
+                "0001-first.md": "# 0001. First\n\n- **Status:** Accepted; its hosting superseded by "
+                                 "[0002](0002-second.md) once the server exists\n- **Date:** 2026-11-01\n",
+                "0002-second.md": "# 0002. Second\n\n- **Status:** Accepted\n- **Date:** 2026-11-02\n"
+                                  "- **Supersedes:** the hosting part of [0001](0001-first.md)\n",
+                # Only the older record's status says so.
+                "0003-third.md": "# 0003. Third\n\n- **Status:** Accepted; its name superseded by "
+                                 "[0004](0004-fourth.md)\n- **Date:** 2026-11-03\n",
+                "0004-fourth.md": "# 0004. Fourth\n\n- **Status:** Accepted\n- **Date:** 2026-11-04\n",
+            })
+            out = run(PY, root / "scripts" / "design_docs.py", "adopt", cwd=root)
+            errors, _ = load(root / "scripts" / "design_docs.py").check(root)
+            self.assertEqual(errors, [])
+            second = (d / "0002-second.md").read_text()
+            self.assertNotIn("supersedes", second.split("---")[1])
+            self.assertIn('amends: ["0001', second)
+            self.assertIn('amends: ["0003 (its name)"]', (d / "0004-fourth.md").read_text())
+            self.assertIn("status: Accepted\n", (d / "0001-first.md").read_text())  # its own status, without the part
+            self.assertIn("- **Status:** Accepted (amended by [0002](0002-second.md)", (d / "0001-first.md").read_text())
+            self.assertIn("- **Status:** Accepted (amended by [0004](0004-fourth.md): its name)",
+                          (d / "0003-third.md").read_text())
+            readme = (d / "README.md").read_text()
+            core = readme[readme.index("### Core"): readme.index("### Operations")]
+            self.assertIn("[0001]", core)
+            self.assertIn("[0003]", core)
+            self.assertNotIn("[0001]", readme[readme.index("### Superseded and rejected"):])
+            self.assertIn("'Supersedes' lines became amends, because the older record stayed in effect: 0002→0001",
+                          out.stdout)
+            self.assertIn("1 statuses said only a part was superseded, so the newer record amends the older one: "
+                          "0004→0003", out.stdout)
+
+    def test_records_written_the_day_it_runs_keep_the_old_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            today = datetime.date.today()
+            tomorrow = (today + datetime.timedelta(days=1)).isoformat()
+            long = " ".join(["word"] * 700)
+            d = old_project(root, "| [0001](0001-first.md) | First | Accepted |\n", {
+                "0001-first.md": f"# 0001. First\n\n- **Status:** Accepted\n- **Date:** {today.isoformat()}\n\n"
+                                 f"{long}\n",
+            })
+            run(PY, root / "scripts" / "design_docs.py", "adopt", cwd=root)
+            script = root / "scripts" / "design_docs.py"
+            self.assertIn(f'STRICT_FROM = "{tomorrow}"', script.read_text())
+            errors, _ = load(script).check(root)
+            self.assertEqual(errors, [])  # 700 words and no enforced-by, but written before the rules
+            (d / "0002-second.md").write_text(f"---\nstatus: Accepted\ndate: {tomorrow}\narea: core\n"
+                                              f'enforced-by: ["review"]\n---\n\n# 0002. Second\n\n{long}\n')
+            run(PY, script, "sync", cwd=root)
+            errors, _ = load(script).check(root)
+            self.assertTrue(any(e.startswith("0002-second.md is 70") for e in errors), errors)
+
+
+def old_project(root: Path, rows: str, heads: dict) -> Path:
+    """A project in the old layout: Core and Operations area pages (titled in lower case, as some projects do),
+    a README index with these rows under Core, and records with header bullets."""
+    d = root / "docs" / "design"
+    d.mkdir(parents=True)
+    (root / "scripts").mkdir()
+    (root / "scripts" / "design_docs.py").write_text((KIT / "template/scripts/design_docs.py").read_text())
+    (d / "architecture.md").write_text(
+        "# Architecture\n\n| Area | What |\n|---|---|\n| [Core](architecture-core.md) | main |\n"
+        "| [Operations](architecture-operations.md) | tooling |\n")
+    for slug in ("core", "operations"):
+        (d / f"architecture-{slug}.md").write_text(
+            f"# Architecture: {slug}\n\nPart of the [overview](architecture.md).\n\n## Components\n\n| A | B |\n|---|---|\n")
+    table = "| # | Decision | Status |\n|---|---|---|\n"
+    (d / "README.md").write_text(
+        "# Design documents\n\n## Plans\n\nOpen:\n\n- None yet.\n\n## Index\n\nEach record is listed once.\n\n"
+        f"### Core\n\nHow it works: [architecture-core.md](architecture-core.md).\n\n{table}{rows}\n"
+        f"### Operations\n\nHow it works: [architecture-operations.md](architecture-operations.md).\n\n{table}\n"
+        f"### Superseded and rejected\n\n{table}\n")
+    for name, head in heads.items():
+        (d / name).write_text(head + "\n## Context\n\nWhy it was needed.\n")
+    return d
 
 
 if __name__ == "__main__":
