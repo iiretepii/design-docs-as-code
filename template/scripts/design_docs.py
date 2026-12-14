@@ -884,18 +884,20 @@ def _links_in(text: str) -> list[tuple[str, str]]:
 
 
 def _part_before(before: str) -> str:
-    """What an old status says was amended: '"opt-in" import' in 'Accepted; "opt-in" import amended by 0016'."""
+    """What an old status says was amended: '"opt-in" import' in 'Accepted; "opt-in" import amended by 0016'.
+    Nothing when "Amended by" starts a sentence, or follows a closed bracket: "(see the update). Amended by 0016"."""
     piece = re.split(r"[;(]", before)[-1]
     piece = re.sub(r"^\s*(Accepted|Proposed|Rejected|Superseded)\b[;,.]?", "", piece).strip(" ,;")
-    return "" if not piece or len(piece) > 80 or re.search(r"[.:]\s", piece) else piece
+    return "" if not piece or len(piece) > 80 or re.search(r"[.:)](\s|$)", piece) else piece
 
 
 def _mentions_after(phrase: str, text: str) -> list[tuple[str, str]]:
     """The records listed right after each "Superseded by" or "amended by" in an old status, with what it says
     about each: "0016, 0125 and 0133", "0100: a note; 0103: a note", or "the floor amended by 0016 (a note); 0125".
     The list ends at the first part that isn't just numbers and a note: "Superseded by 0164 on 2026-12-12. It was
-    Accepted (amended by 0042; 0044)" names only 0164."""
-    t, found = _unlink(text), {}
+    Accepted (amended by 0042; 0044)" names only 0164. "; by 0110: a note" and ", and by 0122: a note" go on the
+    list."""
+    t, found = re.sub(r"(?:[;,]\s*(?:and\s+)?|\s+and\s+)by\s+(?=0\d{3}\b)", "; ", _unlink(text)), {}
     for m in re.finditer(re.escape(phrase), t, re.I):
         part = _part_before(t[:m.start()])
         for segment in _top_level(t[m.end():])[0]:

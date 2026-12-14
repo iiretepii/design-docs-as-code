@@ -569,6 +569,28 @@ class Adopt(unittest.TestCase):
             self.assertIn("1 statuses said only a part was superseded, so the newer record amends the older one: "
                           "0004→0003", out.stdout)
 
+    def test_a_note_in_a_status_is_only_what_it_says_about_that_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rows = "".join(f"| [{n}]({n}-r.md) | R{n} | Accepted |\n" for n in ("0001", "0002", "0003", "0004"))
+            d = old_project(root, rows, {
+                # "Amended by" starts a sentence after a closed bracket: nothing before it is about 0004.
+                "0001-r.md": "# 0001. R0001\n\n- **Status:** Accepted (2026-11-01), built in phase 1 ([see the "
+                             "update](#update)). Amended by [0004](0004-r.md): one change.\n- **Date:** 2026-11-01\n",
+                # "…, and by" and "; by" carry the list on.
+                "0002-r.md": "# 0002. R0002\n\n- **Status:** Accepted (amended by [0003](0003-r.md): a change, and "
+                             "by [0004](0004-r.md): another; by [0001](0001-r.md): an older one)\n"
+                             "- **Date:** 2026-11-02\n",
+                "0003-r.md": "# 0003. R0003\n\n- **Status:** Accepted\n- **Date:** 2026-11-03\n",
+                "0004-r.md": "# 0004. R0004\n\n- **Status:** Accepted\n- **Date:** 2026-11-04\n",
+            })
+            run(PY, root / "scripts" / "design_docs.py", "adopt", cwd=root)
+            errors, _ = load(root / "scripts" / "design_docs.py").check(root)
+            self.assertEqual(errors, [])
+            self.assertIn('amends: ["0001 (one change.)", "0002 (another)"]', (d / "0004-r.md").read_text())
+            self.assertIn('amends: ["0002 (a change)"]', (d / "0003-r.md").read_text())
+            self.assertIn('amends: ["0002 (an older one)"]', (d / "0001-r.md").read_text())
+
     def test_records_written_the_day_it_runs_keep_the_old_rules(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
