@@ -56,21 +56,20 @@ TITLE_MAX = 160             # characters in a record's title or summary: its lin
 MAX_WORDS = 600             # words in a record, not counting its header, the owner's calls or "As built"
 STRICT_FROM = "0000-00-00"  # records dated before this skip the strict rules (adopt sets it)
 PAGE_WORDS = 4000           # an area page or the overview past this gets a warning: split the area, not its rules
-AMEND_WARN = 3              # warn when an accepted record accumulates this many active amendments
 RESERVE_REMOTE = None       # e.g. "origin": claim numbers there as well, for agents working from other clones
 RESERVE_REF_PREFIX = "refs/design-docs"  # change to "refs/notes/design-docs" if a host restricts custom refs
-SYNC_CLAUDE_RULES = True    # generate .claude/rules/design-<area>.md when an area page declares paths:
+SYNC_CLAUDE_RULES = False   # True: generate .claude/rules/design-<area>.md when an area page declares paths:
 NUMBERED = {                # kind: (its files, relative to the project; digits). Two files of a kind can't share one.
     "records": ("docs/design/[0-9][0-9][0-9][0-9]-*.md", 4),
     # "migrations": ("app/sql/[0-9][0-9][0-9]_*.sql", 3),
 }
-CITATION = re.compile(r"\bADRs?[-\s]+(\d{4}(?:\s*(?:,\s*and|and|,)\s*\d{4})*)\b")  # e.g. ADR NNNN, ADRs NNNN, MMMM
+CITATION = re.compile(r"\bADRs?[-\s]+(\d{4}(?:\s*(?:,\s*and|and|,)\s*\d{4}(?![\d-]))*)\b")  # e.g. ADR NNNN, ADRs NNNN, MMMM; not a date
 SKIP_CITATIONS_IN = ("docs/design/",)       # paths whose citations aren't checked
 # -------------------------------------------------------------------------------------------------------------------
 
 OWN_STATUSES = ("Proposed", "Accepted", "Rejected")
 LISTED_IN_AREA = ("proposed", "accepted")   # shown under their area in README.md's index
-IN_EFFECT = ("accepted",)                   # allowed in Rules today and code citations
+IN_EFFECT = ("proposed", "accepted")       # allowed in Rules today and code citations: not superseded or rejected
 PLAN_STATUSES = ("proposed", "open", "on-hold", "finished")
 PLAN_GROUPS = (("open", "Open"), ("proposed", "Proposed, not started"), ("on-hold", "On hold"),
                ("finished", "Finished"))
@@ -734,7 +733,6 @@ def check(root: Path, allow_drafts: bool = False) -> tuple[list[str], list[str]]
             call = SMALL_CALL.search(b)
             if not cited and not call:
                 E.append(f"{a.page}: a rule cites no record (or Call (YYYY-MM-DD): reason): {short}")
-            cited_nums = {num for num, _ in cited}
             for n, fname in cited:
                 cited_in_rules.add(n)
                 if fname[:4] != n:
@@ -743,23 +741,16 @@ def check(root: Path, allow_drafts: bool = False) -> tuple[list[str], list[str]]
                     E.append(f"{a.page}: a rule cites {n}, which doesn't exist: {short}")
                 elif m.state(m.records[n]) not in IN_EFFECT:
                     E.append(f"{a.page}: a rule cites {n}, which is {m.status_text(m.records[n], False, True)}: "
-                             f"cite an accepted record in effect: {short}")
-                else:
-                    unacked = [x for x in m.amended_by.get(n, [])
-                               if x not in cited_nums and m.state(m.records[x]) == "accepted"
-                               and m.records[x].date >= STRICT_FROM and not m.records[x].rule]
-                    if unacked:
-                        E.append(f"{a.page}: a rule cites {n}, amended by {', '.join(unacked)}: "
-                                 f"review the rule and cite the amending record(s): {short}")
+                             f"cite the record in effect: {short}")
             for part in re.findall(r"\bTests?:(.*)", b):
                 for ref in re.findall(r"`([^`]+)`", part):
                     missing = _resolve(root, ref, strict=False, allow_review=False)
                     if missing:
                         E.append(f"{a.page}: a rule's test is missing ({missing}): {short}")
-        page_wc = words(no_comments(text))
+        page_wc = words(no_comments(strip_blocks(text)))
         if page_wc > PAGE_WORDS:
             W.append(f"{a.page} is {page_wc} words: consider splitting the area")
-    overview_wc = words(no_comments(m.overview))
+    overview_wc = words(no_comments(strip_blocks(m.overview)))
     if overview_wc > PAGE_WORDS:
         W.append(f"architecture.md is {overview_wc} words: the overview should stay short")
 
@@ -851,11 +842,6 @@ def check(root: Path, allow_drafts: bool = False) -> tuple[list[str], list[str]]
         if strict and m.state(r) == "accepted" and n not in cited_in_rules and not r.rule:
             E.append(f"{where}: accepted record isn't cited in any area's Rules today "
                      '(add a rule there, or set rule: "none (<reason>)")')
-        if m.state(r) == "accepted":
-            active_amenders = [x for x in m.amended_by.get(n, []) if m.state(m.records[x]) == "accepted"]
-            if len(active_amenders) >= AMEND_WARN:
-                W.append(f"{where} has been amended {len(active_amenders)} times ({', '.join(active_amenders)}): "
-                         "consider a consolidating record that supersedes it")
         if r.date > today:
             W.append(f"{where} is dated {r.date}, after today")
 

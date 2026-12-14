@@ -5,7 +5,7 @@ Start with `README.md` and `docs/design/architecture.md`.
 ## Design decisions: always keep `docs/design/` current
 
 - Before changing an area, read its page, `docs/design/architecture-<area>.md`, or run `python3 scripts/design_docs.py context <files>`. Its **Rules today** are the rules that hold now; the records it cites, and those cited in the code you're changing, say why.
-- A change to how an area works edits that area's Rules today in the same commit: the rule's line, citing its accepted record and the test that pins it. A small call (an order, a colour, a label) goes there too with `Call (YYYY-MM-DD): <reason>` — no record needed.
+- A change to how an area works edits that area's Rules today in the same commit: the rule's line, citing its record and the test that pins it. A small call (an order, a colour, a label) goes there too with `Call (YYYY-MM-DD): <reason>` — no record needed.
 - A choice that is hard to reverse, crosses areas, or trades one quality for another also gets a decision record in the same commit: `python3 scripts/design_docs.py new "The decision, as a sentence" --area <area>` (or `--draft` offline, then `finalize` before committing). Never pick a record number by hand.
 - Accepted records are history: don't rewrite them. A changed decision is a new record that lists the old one under `amends` or `supersedes` in its front matter, and updates every rule in Rules today that cited it. Never edit a generated block; `python3 scripts/design_docs.py sync` writes them.
 - Each accepted record names what enforces it in `enforced-by` (a test, a check or a hook, or `"review (<why untestable>)"`), stays under 600 words, and appears in its area's Rules today (or sets `rule: "none (<reason>)"`).

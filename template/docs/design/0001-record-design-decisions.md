@@ -19,7 +19,7 @@ Code shows what was built, not why, or what was considered and turned down. A lo
 2. **Records say why,** for choices that are hard to reverse, cross areas, or trade one quality for another. A smaller call is a line in Rules today. Records are history: a changed decision is a new record that amends or supersedes the old one in its front matter.
 3. **The rest is generated** by `scripts/design_docs.py sync`: each record's header, the index, the plans list, and any path-scoped `.claude/rules/` pointers from area `paths:`.
 4. **Numbers are claimed, not picked.** `scripts/design_docs.py new` takes the next number through git, so two agents can't take the same one.
-5. **The check enforces it** before every commit: front matter, links, the generated parts, rules that cite accepted records (or dated owner calls), the tests named in `enforced-by`, and records under 600 words.
+5. **The check enforces it** before every commit: front matter, links, the generated parts, rules that cite records in effect (or dated owner calls), the tests named in `enforced-by`, and records under 600 words.
 6. **Big changes get a plan:** options and a recommendation, the owner's calls, Proposed records and a phased plan, built only once the owner approves it.
 
 The areas to start with: {{AREA_LIST}}.

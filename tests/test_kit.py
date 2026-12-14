@@ -709,7 +709,8 @@ class AlignmentAndFixes(Base):
         self.assertNotIn("Sort lists by name first", joined)
         self.assertIn("a rule's test is missing (tests/missing.py doesn't exist)", joined)
 
-    def test_proposed_record_cannot_be_cited_in_rules_today_and_warns_in_code(self):
+    def test_a_proposed_record_can_be_cited_in_rules_today_and_in_code(self):
+        # A Proposed record whose first part is built and running is cited where it applies (as in 2.1).
         self.p.record("0002", "not-built-yet", status="Proposed", enforced="", rule="")
         page = self.p.design / "architecture-core.md"
         page.write_text(page.read_text().replace(
@@ -718,8 +719,8 @@ class AlignmentAndFixes(Base):
         (self.p.root / "draft_app.py").write_text("# (ADR 0002)\n")
         self.p.sync()
         errors, warnings = self.p.check()
-        self.assertTrue(any("a rule cites 0002, which is Proposed" in e for e in errors), errors)
-        self.assertTrue(any("ADR 0002 (Proposed) is cited in draft_app.py:1" in w for w in warnings), warnings)
+        self.assertFalse(any("0002" in e for e in errors), errors)
+        self.assertFalse(any("ADR 0002" in w for w in warnings), warnings)
 
     def test_accepted_record_must_appear_in_rules_today_or_declare_rule_none(self):
         self.p.record("0002", "orphan", rule="")
@@ -744,7 +745,8 @@ class AlignmentAndFixes(Base):
         self.assertIn("0003-commented-test.md: enforced-by names 'sample_tests.py::test_disabled', but sample_tests.py has no test_disabled", joined)
         self.assertNotIn("0004-live-test", joined)
 
-    def test_rule_citing_amended_record_fails_until_amendment_is_acknowledged(self):
+    def test_a_rule_citing_an_amended_record_needn_t_cite_the_amendment(self):
+        # An amendment changes one part of a record, not every rule that cites it.
         self.p.record("0002", "base-rule", rule="")
         self.p.record("0003", "amend-rule", extra='amends: ["0002 (stricter limit)"]\n', rule="")
         page = self.p.design / "architecture-core.md"
@@ -752,14 +754,29 @@ class AlignmentAndFixes(Base):
             "- _None yet._",
             "- **Base rule.** Why: [0002](0002-base-rule.md)."))
         self.p.sync()
-        self.assertError("a rule cites 0002, amended by 0003")
-        # Updating the rule to cite 0003 as well clears both the amendment and orphan checks.
+        errors, _ = self.p.check()
+        self.assertFalse(any("amended by" in e for e in errors), errors)
+        # 0003 still needs a rule of its own somewhere, or rule: none (...).
         page.write_text(page.read_text().replace(
             "Why: [0002](0002-base-rule.md).",
             "Why: [0002](0002-base-rule.md), [0003](0003-amend-rule.md)."))
         self.assertClean()
 
-    def test_consolidation_warning_after_three_amendments(self):
+    def test_a_date_after_a_citation_is_not_a_record_number(self):
+        (self.p.root / "app.py").write_text("# sent before the charger ramped up (ADR 0001, 2026-12-02 and later)\n"
+                                            "# ADRs 0001, 0001 and 0001\n")
+        errors, _ = self.p.check()
+        self.assertFalse(any("2026" in e for e in errors), errors)
+
+    def test_generated_blocks_do_not_count_toward_a_pages_words(self):
+        page = self.p.design / "architecture-core.md"
+        filler = "<!-- BEGIN GENERATED records: written by sync -->\n" + "word " * 5000 + "\n<!-- END GENERATED records -->\n"
+        page.write_text(page.read_text() + "\n" + filler)
+        _, warnings = self.p.check()
+        self.assertFalse(any("architecture-core.md is" in w for w in warnings), warnings)
+
+    def test_many_amendments_ask_for_no_consolidating_record(self):
+        # Rules today hold the current design, so a much-amended record needs no record that rewrites it.
         self.p.record("0002", "base")
         self.p.record("0003", "amend-1", extra='amends: ["0002"]\n')
         self.p.record("0004", "amend-2", extra='amends: ["0002"]\n')
@@ -767,7 +784,7 @@ class AlignmentAndFixes(Base):
         self.p.sync()
         errors, warnings = self.p.check()
         self.assertEqual(errors, [])
-        self.assertTrue(any("0002-base.md has been amended 3 times" in w for w in warnings), warnings)
+        self.assertFalse(any("amended" in w for w in warnings), warnings)
 
     def test_link_number_mismatch_in_rules_today_fails(self):
         self.p.record("0002", "real")
@@ -853,9 +870,13 @@ class ContextAndDiff(Base):
         (self.p.root / "tests" / "test_core.py").write_text("def test_sleep():\n    assert True\n")
         self.p.sync()
         self.assertClean()
-
-        # sync generated .claude/rules/design-core.md pointing at the page
         rule_file = self.p.root / ".claude" / "rules" / "design-core.md"
+        self.assertFalse(rule_file.exists())         # off by default: SYNC_CLAUDE_RULES = False
+
+        # turned on, sync generates .claude/rules/design-core.md pointing at the page
+        self.p.script.write_text(self.p.script.read_text().replace("SYNC_CLAUDE_RULES = False", "SYNC_CLAUDE_RULES = True"))
+        self.p.sync()
+        self.assertClean()
         self.assertTrue(rule_file.is_file())
         rule_text = rule_file.read_text()
         self.assertIn('"src/core/**"', rule_text)

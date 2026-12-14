@@ -74,7 +74,7 @@ Everything that points from one document to another is **generated** from the fr
 - each record's header, including "amended by" and "superseded by";
 - the index (grouped by area, with superseded and rejected at the end);
 - the plans list;
-- path-scoped `.claude/rules/design-<area>.md` pointers when an area page declares `paths:`.
+- with `SYNC_CLAUDE_RULES = True`, path-scoped `.claude/rules/design-<area>.md` pointers when an area page declares `paths:`.
 
 Nobody edits those by hand, so they can't drift. Area pages no longer duplicate the records table: they stay focused on `Rules today`, components and data, and link to the index in `README.md`.
 
@@ -100,7 +100,7 @@ The part of an area page that matters most:
 ```
 
 - **One line per rule,** stated as the rule, not as history. "Sessions close after 6 hours", not "0015 said 8 hours, but 0031 changed it".
-- **Each line cites the accepted record in effect.** The check fails a line that cites a Proposed, Superseded or Rejected record, or an Accepted record that was amended by a newer record not cited on that line—forcing the live rule to move forward with the decision.
+- **Each line cites the record in effect,** Accepted, or Proposed while its first part is built. The check fails a line that cites a superseded or rejected record, so the line moves forward when the decision does. When a record is amended, update the lines the amendment changes and cite the amending record there; lines it doesn't touch keep their citation.
 - **Every accepted record appears here** (unless its front matter explicitly sets `rule: "none (<reason>)"`, e.g. for a one-time migration). An agent can't silently forget to update `Rules today`.
 - **A test where one fits,** written as `Test:` and a path, with `::name` if you like. The check fails when the file or name doesn't exist (ignoring commented-out lines).
 - **Small calls go here too:** an order, a colour or a label. Tag them `Call (YYYY-MM-DD): <reason>` so they cost no record, carry provenance for future agents, and stand out in code review.
@@ -191,9 +191,9 @@ A change too big for one record goes through these steps:
   - **Conventions live on the area pages,** not in `AGENTS.md`. The template's has a table of which page to read for which work, and a few **hard lines**: the rules that hold everywhere and cost most when broken. Each hard line is also a rule on its page, with a test. In the project the kit came from, moving the conventions out halved the file, to about 1,000 words.
 - **Path-scoped context (`paths:` + `context`):** add optional `paths: ["src/billing/**"]` front matter to an area page. Then:
   - `python3 scripts/design_docs.py context <files...>` (or `--diff main`, `--json`) gives an agent only the matching area's `Rules today`, Y-statements of `ADR NNNN` cited in those files, and decisions pinned by those test files;
-  - `python3 scripts/design_docs.py sync` automatically generates `.claude/rules/design-<area>.md` pointing Claude Code at the area page (pointing, never copying, so it can't drift).
+  - with `SYNC_CLAUDE_RULES = True` (off by default until it's shown to help), `python3 scripts/design_docs.py sync` generates `.claude/rules/design-<area>.md` pointing Claude Code at the area page (pointing, never copying, so it can't drift).
 - **The citations in code** (`ADR 0009`, `ADR-0009`, or `ADRs 0009, 0014`) tell an agent which records apply to what it's changing.
-- **The pre-commit hook and CI** catch what an agent forgets: a missed sync, an orphaned accepted record, a rule citing an amended/proposed/superseded record, bare `"review"` enforcement, a test that was renamed or commented out, or a number taken twice.
+- **The pre-commit hook and CI** catch what an agent forgets: a missed sync, an orphaned accepted record, a rule citing a superseded or rejected record, bare `"review"` enforcement, a test that was renamed or commented out, or a number taken twice.
 - **Human review alignment (`check --diff main`):** prints the areas and cited ADRs touched by the diff alongside every newly added `Call (...)`, `rule: none (...)`, and `review (...)` justification—the exact lines a human reviewer should inspect.
 
 ## Keep it checked
@@ -203,14 +203,14 @@ A change too big for one record goes through these steps:
 - every record has front matter with a known status, a date and an area, and its title line has its own number;
 - every link in front matter names a record that exists, nothing amends or supersedes a rejected record, nothing both amends and supersedes the same record, and `supersedes` has no cycles;
 - no two records, or two files of any kind in `NUMBERED`, share a number, and no unfinalized `draft-*.md` records remain (unless `--allow-drafts`);
-- the generated parts (headers, index, plans, and `.claude/rules/` pointers) are what sync would write;
-- every area page is linked from the overview, links back, and has Rules today; every rule cites an accepted record in effect (including any active amending records) or a dated `Call (YYYY-MM-DD): <reason>`, and its tests exist in uncommented code;
+- the generated parts (headers, index, plans, and any `.claude/rules/` pointers) are what sync would write;
+- every area page is linked from the overview, links back, and has Rules today; every rule cites a record in effect (Proposed or Accepted) or a dated `Call (YYYY-MM-DD): <reason>`, and its tests exist in uncommented code;
 - each record from `STRICT_FROM` on is at most 600 words with a title of 160 characters or fewer; an accepted one names a real `enforced-by` (or `"review (<reason>)"`) and is cited in `Rules today` (or sets `rule: "none (<reason>)"`);
 - every plan has a known status, valid date, and existing records, and a finished plan lists no Proposed records;
 - every link between the docs resolves;
 - every `ADR NNNN` cited in tracked or untracked non-ignored files exists.
 
-It warns, without failing, when an area page or the overview passes 4,000 words, an accepted record accumulates 3 or more amendments (prompting a consolidating `supersedes` record), an open plan has no Proposed records left, or code cites a proposed, superseded or rejected record. Rules today are what fill a page, so split the area rather than trim its rules. When it passes, it counts test-enforced vs review-only records, rules, and rules without a test; `check --untested` lists untested rules, `check --diff <base>` prints a human-review alignment summary, and `--json` emits structured output.
+It warns, without failing, when an area page or the overview passes 4,000 words, an open plan has no Proposed records left, or code cites a superseded or rejected record. A much-amended record needs no consolidating record: Rules today already say what holds. Rules today are what fill a page, so split the area rather than trim its rules. When it passes, it counts test-enforced vs review-only records, rules, and rules without a test; `check --untested` lists untested rules, `check --diff <base>` prints a human-review alignment summary, and `--json` emits structured output.
 
 Run it wherever the project runs its checks:
 
