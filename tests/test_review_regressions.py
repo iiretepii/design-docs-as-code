@@ -91,14 +91,11 @@ class DecisionState(Base):
         self.assertEqual(area["rules"], [])
         self.assertEqual(area["proposed_rules"], [rule[2:]])
 
-    def test_cross_area_citation_requires_declaration_and_owning_area_rule(self):
+    def test_a_rule_may_cite_another_areas_record_which_still_needs_a_rule_in_its_own_area(self):
         operations = self.p.design / "architecture-operations.md"
         rule = "- **Retry twice.** Why: [0002](0002-retry-twice.md)."
         self.p.record("0002", "retry-twice", rule="")
         operations.write_text(operations.read_text().replace("\n## Components", f"\n{rule}\n\n## Components"))
-        self.p.sync()
-        self.assertError("list 'operations' in also-applies-to")
-        self.p.record("0002", "retry-twice", rule="", extra='also-applies-to: ["operations"]\n')
         self.p.sync()
         self.assertError("isn't cited in its own area's Rules today")
         core = self.p.design / "architecture-core.md"

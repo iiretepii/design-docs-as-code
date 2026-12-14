@@ -84,7 +84,7 @@ PLAN_STATUSES = ("proposed", "open", "on-hold", "finished")
 PLAN_GROUPS = (("open", "Open"), ("proposed", "Proposed, not started"), ("on-hold", "On hold"),
                ("finished", "Finished"))
 RECORD_KEYS = ("status", "date", "area", "summary", "rule", "builds-on", "amends", "supersedes", "related",
-               "enforced-by", "also-applies-to")
+               "enforced-by")
 AREA_KEYS = ("paths",)
 PLAN_KEYS = ("status", "date", "summary", "records")
 LINK_KEYS = (("builds-on", "Builds on", "Builds on"), ("amends", "Amends", "Would amend"),
@@ -96,6 +96,7 @@ BEGIN = "<!-- BEGIN GENERATED {name}: written by `python3 scripts/design_docs.py
 END = "<!-- END GENERATED {name} -->"
 RULES_HEADING = re.compile(r"^## Rules today[ \t]*$", re.M)
 PROPOSED_HEADING = re.compile(r"^## Proposed rules[ \t]*$", re.M)
+LIST_ITEM = re.compile(r"^(?:[-*+]|\d{1,3}[.)])[ \t]+")  # a Markdown list item: -, *, + or 1. / 1)
 RULE_ID = re.compile(r"\bRule ID:\s*`([a-z0-9]+(?:[._-][a-z0-9]+)*)`")
 RECORD_LINK = re.compile(r"\[(\d{4})\]\((\d{4}-[^)\s#]+\.md)(?:#[^)]*)?\)")
 SMALL_CALL = re.compile(r"\bCall\s*\((\d{4}-\d{2}-\d{2})\)\s*:\s*(\S.+)")
@@ -142,8 +143,16 @@ def _is_review(ref: str) -> bool:
     return s.lower() == "review" or bool(REVIEW_REASON.match(s))
 
 
-def _strip_line_comments(text: str) -> str:
-    return re.sub(r"^[ \t]*(?:#|//).*$", "", text, flags=re.M)
+BLOCK_COMMENT_SUFFIXES = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".css", ".scss", ".less", ".go", ".rs",
+                          ".java", ".kt", ".c", ".h", ".cc", ".cpp", ".hpp", ".swift", ".cs", ".php", ".sql"}
+
+
+def _strip_line_comments(text: str, suffix: str = "") -> str:
+    suffix = suffix.lower()
+    if suffix in BLOCK_COMMENT_SUFFIXES:
+        text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    markers = r"#|//|--" if suffix == ".sql" else r"#|//"
+    return re.sub(rf"^[ \t]*(?:{markers}).*$", "", text, flags=re.M)
 
 
 def _strip_sections(body: str, prefixes: tuple[str, ...]) -> str:
@@ -415,7 +424,6 @@ class Record:
         self.own = first_word(self.status)
         self.date = str(f.get("date", "") or "")
         self.area = str(f.get("area", "") or "")
-        self.other_areas = _list(f.get("also-applies-to"))
         self.summary = str(f.get("summary", "") or "")
         self.rule = str(f.get("rule", "") or "")
         self.links: dict[str, list[str]] = {}
@@ -452,6 +460,10 @@ class Record:
         return ""
 
 
+PLAN_STATUS_WORDS = (("proposed", ("proposed",)), ("open", ("approved", "open")),
+                     ("on-hold", ("on hold", "on-hold")), ("finished", ("finished",)))
+
+
 class Plan:
     def __init__(self, path: Path):
         self.path = path
@@ -462,6 +474,9 @@ class Plan:
         self.date = str(f.get("date", "") or "")
         self.summary = str(f.get("summary", "") or "")
         self.records = _list(f.get("records"))
+        line = re.search(r"^- \*\*Status:\*\*\s*(.+)$", no_comments(self.rest), re.M)
+        said = line.group(1).strip().lower() if line else ""
+        self.said_status = next((status for status, starts in PLAN_STATUS_WORDS if said.startswith(starts)), None)
         m = re.search(r"^# (?:Plan: )?(.+)$", self.rest, re.M)
         self.title = m.group(1).strip() if m else path.stem
 
@@ -700,12 +715,71 @@ def _resolve(root: Path, ref: str, strict: bool = False, allow_review: bool = Tr
                                if isinstance(node, classes_and_functions) and node.name == name), None)
             if definition is None:
                 return f"{path} has no {name} definition"
+            marker = _skip_marker(definition)
+            if marker:
+                return f"{path}: {name} is marked {marker}, so it doesn't run as a check"
             scope = definition
         return None
-    text = _strip_line_comments(p.read_text(encoding="utf-8", errors="ignore"))
+    text = _strip_line_comments(p.read_text(encoding="utf-8", errors="ignore"), p.suffix)
     for name in names:
         if not re.search(r"\b" + re.escape(name) + r"\b", text):
             return f"{path} has no {name}"
+    return None
+
+
+CODE_EXTENSIONS = {"py", "pyi", "js", "mjs", "cjs", "ts", "tsx", "jsx", "css", "scss", "html", "sql", "sh", "json",
+                   "yml", "yaml", "toml", "ini", "cfg", "conf", "md", "txt", "go", "rs", "java", "kt", "rb", "php",
+                   "c", "h", "cc", "cpp", "hpp", "swift", "cs", "lock"}
+PATH_TOKEN = re.compile(r"[\w.@+-]+(?:/[\w.@+-]+)*/?")
+
+
+def _component_paths(text: str) -> list[str]:
+    """The backticked file paths in the Code column of an area page's '## Components' table."""
+    m = re.search(r"^## Components[ \t]*$", text, re.M)
+    if not m:
+        return []
+    rest = no_comments(text[m.end():])
+    nxt = re.search(r"^## ", rest, re.M)
+    out, col = [], None
+    for line in (rest[: nxt.start()] if nxt else rest).split("\n"):
+        if not line.lstrip().startswith("|"):
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if col is None:  # the header row says which column holds the code
+            col = next((i for i, c in enumerate(cells) if c.lower() == "code"), 1)
+            continue
+        if col >= len(cells) or all(re.fullmatch(r":?-+:?", c) for c in cells if c):
+            continue
+        for tok in (t.strip() for t in re.findall(r"`([^`]+)`", cells[col])):
+            ext = tok.rsplit(".", 1)[-1].lower() if "." in tok.rsplit("/", 1)[-1] else ""
+            if PATH_TOKEN.fullmatch(tok) and ("/" in tok or ext in CODE_EXTENSIONS):
+                out.append(tok)
+    return out
+
+
+def _path_endings(paths: list[str]) -> set[str]:
+    """Every ending of every listed file and folder, so 'billing.py' and 'app/billing.py' both match app/billing.py."""
+    folders = {p.rsplit("/", i)[0] for p in paths for i in range(1, p.count("/") + 1)}
+    out: set[str] = set()
+    for p in set(paths) | folders:  # a submodule is listed like a file
+        parts = p.split("/")
+        out.update("/".join(parts[i:]) for i in range(len(parts)))
+    return out
+
+
+def _skip_marker(node: ast.AST) -> str | None:
+    """'@pytest.mark.skip' and the like when a test is always skipped or expected to fail; skipif doesn't count."""
+    for dec in getattr(node, "decorator_list", []):
+        target, parts = (dec.func if isinstance(dec, ast.Call) else dec), []
+        while isinstance(target, ast.Attribute):
+            parts.append(target.attr)
+            target = target.value
+        if isinstance(target, ast.Name):
+            parts.append(target.id)
+        dotted = ".".join(reversed(parts))
+        if dotted.endswith(("mark.skip", "mark.xfail")) or dotted in (
+                "skip", "unittest.skip", "expectedFailure", "unittest.expectedFailure"):
+            return "@" + dotted
     return None
 
 
@@ -719,8 +793,9 @@ def _rules(text: str, heading: re.Pattern = RULES_HEADING) -> list[str] | None:
     section = rest[: nxt.start()] if nxt else rest
     bullets: list[str] = []
     for line in section.split("\n"):
-        if line.startswith("- "):
-            bullets.append(line)
+        item = LIST_ITEM.match(line)
+        if item:  # any list marker counts, so a rule can't slip past the check as "* " or "1. "
+            bullets.append("- " + line[item.end():])
         elif bullets and line.startswith((" ", "\t")) and line.strip():
             bullets[-1] += " " + line.strip()
     return bullets
@@ -778,6 +853,10 @@ def staged_snapshot(root: Path):
                     mode, oid, stage = info.split()
                     if stage != b"0":
                         raise ProjectError("--staged cannot check an unmerged file: " + os.fsdecode(name))
+                    if mode == b"160000":  # a submodule: an empty folder, so paths that name it still resolve
+                        (snapshot / os.fsdecode(name)).mkdir(parents=True, exist_ok=True)
+                        paths.append(snapshot / os.fsdecode(name))
+                        continue
                     if mode not in (b"100644", b"100755", b"120000"):
                         continue
                     target = snapshot / os.fsdecode(name)
@@ -865,6 +944,8 @@ def check(root: Path, allow_drafts: bool = False, *, files: list[Path] | None = 
             E.append(f"{p.name} isn't linked from architecture.md")
     cited_in_rules: set[tuple[str, str]] = set()
     rule_ids: dict[str, str] = {}
+    listing = files if files is not None else tracked_files(root)
+    known = _path_endings([f.relative_to(root).as_posix() for f in listing]) if listing is not None else None
     for a in m.areas:
         p = d / a.page
         if not p.exists():
@@ -912,8 +993,6 @@ def check(root: Path, allow_drafts: bool = False, *, files: list[Path] | None = 
                         E.append(f"{a.page}: a current rule cites Proposed record {n}; move it to '## Proposed rules'")
                     elif active:
                         cited_in_rules.add((a.slug, n))
-                    if a.slug != r.area and a.slug not in r.other_areas:
-                        E.append(f"{a.page}: record {n} belongs to area {r.area!r}; list {a.slug!r} in also-applies-to")
                 has_tests, refs = rule_tests(b)
                 if has_tests and not refs:
                     E.append(f"{a.page}: write a backticked test or check reference after 'Test:': {short}")
@@ -921,6 +1000,10 @@ def check(root: Path, allow_drafts: bool = False, *, files: list[Path] | None = 
                     missing = _resolve(root, ref, strict=False, allow_review=False)
                     if missing:
                         E.append(f"{a.page}: a rule's test is missing ({missing}): {short}")
+        if known is not None:
+            for token in _component_paths(text):
+                if token.lstrip("./").rstrip("/") not in known:
+                    E.append(f"{a.page}: Components names `{token}`, which matches no file in the project")
         page_wc = words(no_comments(strip_blocks(text)))
         if page_wc > cfg.PAGE_WORDS:
             W.append(f"{a.page} is {page_wc} words: consider splitting the area")
@@ -997,9 +1080,6 @@ def check(root: Path, allow_drafts: bool = False, *, files: list[Path] | None = 
             E.append(f"{where}: date {r.date!r} isn't a valid YYYY-MM-DD date")
         if r.area not in m.area_by_slug:
             E.append(f"{where}: area {r.area!r} isn't one of {', '.join(a.slug for a in m.areas)}")
-        for area in r.other_areas:
-            if area not in m.area_by_slug or area == r.area:
-                E.append(f"{where}: also-applies-to must name another existing area, got {area!r}")
         if r.rule and not RULE_OPT_OUT.match(r.rule.strip()):
             E.append(f'{where}: rule {r.rule!r} must be "none (<reason>)"')
         for key, item in r.bad_links:
@@ -1059,6 +1139,9 @@ def check(root: Path, allow_drafts: bool = False, *, files: list[Path] | None = 
                 E.append(f"{p.path.name}: records lists {t}, which doesn't exist")
             elif p.status == "finished" and m.records[t].own == "Proposed":
                 E.append(f"{p.path.name}: finished plan still lists Proposed record {t}")
+        if p.said_status and p.status in PLAN_STATUSES and p.said_status != p.status:
+            E.append(f"{p.path.name}: front matter says status {p.status!r}, but its '- **Status:**' line says "
+                     f"{p.said_status!r}: make them agree")
         if p.status == "open" and p.records and all(t in m.records and m.records[t].own != "Proposed"
                                                     for t in p.records):
             W.append(f"{p.path.name} is open but has no Proposed records left: mark it finished?")
@@ -1149,6 +1232,29 @@ def _remote_numbered_files(root: Path, remote: str, pattern: str) -> list[str]:
             if path and _matches_numbered_path(path, pattern)]
 
 
+def _branch_numbered_files(root: Path, pattern: str) -> list[str]:
+    """Numbered files on every local and remote-tracking branch, so a number used on another branch isn't claimed."""
+    literal = []
+    for part in pattern.split("/")[:-1]:
+        if any(ch in part for ch in "*?["):
+            break
+        literal.append(part)
+    folder = "/".join(literal)
+    oids = dict.fromkeys(git(root, "for-each-ref", "--format=%(objectname)", "refs/heads", "refs/remotes").stdout.split())
+    if not oids:
+        return []
+    # One call finds each branch's copy of the folder; branches that share a copy are read once.
+    found = git(root, "cat-file", "--batch-check",
+                stdin="".join(f"{oid}:{folder}\n" if folder else f"{oid}^{{tree}}\n" for oid in oids)).stdout
+    trees = dict.fromkeys(line.split()[0] for line in found.splitlines() if line.split()[1:2] == ["tree"])
+    names: list[str] = []
+    for tree in trees:
+        res = git(root, "ls-tree", "-r", "--name-only", "-z", tree)
+        names += [Path(f).name for f in res.stdout.split("\0")
+                  if f and _matches_numbered_path(f"{folder}/{f}" if folder else f, pattern)]
+    return names
+
+
 def reserve(root: Path, kind: str = "records", remote: str | None = None) -> str:
     """Claim the next free number of a kind, atomically, and return it."""
     cfg = settings(root)
@@ -1159,7 +1265,7 @@ def reserve(root: Path, kind: str = "records", remote: str | None = None) -> str
         sys.exit("claiming a number needs git: run it inside the project's repository")
     prefix = f"{cfg.RESERVE_REF_PREFIX.rstrip('/')}/{kind}/"
     git_output(root, "check-ref-format", prefix + "1")
-    filenames = [p.name for p in root.glob(pattern)]
+    filenames = [p.name for p in root.glob(pattern)] + _branch_numbered_files(root, pattern)
     refs = git_output(root, "for-each-ref", "--format=%(refname)", prefix).splitlines()
     if remote:
         refs.extend(_remote_refs(root, remote, prefix + "*"))
@@ -1239,8 +1345,6 @@ def new(root: Path, title: str, area: str, remote: str | None, draft: bool = Fal
     text = re.sub(r"^area: .*$", f"area: {area}", text, count=1, flags=re.M)
     write(path, text)
     sync(root)
-    if m.settings.RESERVE_REMOTE and not remote:
-        print(f"note: {num} is claimed in this clone only; other clones may choose the same number")
     return path
 
 
@@ -1432,6 +1536,9 @@ def format_context(ctx: dict) -> str:
         return "no files specified"
     if not ctx["areas"] and not ctx["cited_records"] and not ctx["enforced_records"]:
         return "no matching area paths, ADR citations, or enforced-by records for: " + ", ".join(ctx["files"])
+    if not ctx["areas"]:
+        lines += ["No area page declares `paths:` that match these files, so no Rules today are shown here. Read the "
+                  "area's page, docs/design/architecture-<area>.md, before changing them.", ""]
     for a in ctx["areas"]:
         lines.append(f"## Area: {a['name']} ({a['page']})")
         if a["rules"]:
@@ -1486,6 +1593,21 @@ def diff_summary(root: Path, base: str, *, git_root: Path | None = None, staged:
                 added_lines.append((f"{f}:{line_num}", line[1:]))
                 line_num += 1
 
+    changed_set, rules_to_recheck = set(changed), []
+    model = Model(root)
+    for a in model.areas:
+        page = model.design / a.page
+        if not page.exists():
+            continue
+        rel_page = f"docs/design/{a.page}"
+        for b in _real_rules(_rules(read(page))):
+            tests = sorted({ref.split("::", 1)[0] for ref in rule_tests(b)[1]} & changed_set)
+            if tests and rel_page not in changed_set:
+                lead = re.match(r"\*\*(.+?)\*\*", b[2:])
+                text = lead.group(1) if lead else b[2:]
+                rules_to_recheck.append({"page": rel_page, "rule": text if len(text) <= 120 else text[:119] + "…",
+                                         "tests": tests})
+
     new_calls, new_opt_outs, new_reviews = [], [], []
     for fname, line in added_lines:
         if SMALL_CALL.search(line):
@@ -1505,6 +1627,7 @@ def diff_summary(root: Path, base: str, *, git_root: Path | None = None, staged:
         "new_calls": new_calls,
         "new_opt_outs": new_opt_outs,
         "new_reviews": new_reviews,
+        "rules_to_recheck": rules_to_recheck,
         "code_cited_without_doc_change": bool(ctx["cited_records"]) and not docs_changed,
     }
 
@@ -1519,6 +1642,10 @@ def format_diff_summary(summary: dict) -> str:
                      + ", ".join(r["num"] for r in summary["cited_records"]) + note)
     if summary["enforced_records"]:
         lines.append("  ADRs pinned by changed tests: " + ", ".join(r["num"] for r in summary["enforced_records"]))
+    if summary["rules_to_recheck"]:
+        lines.append("  Rules whose tests changed, on pages this diff leaves alone (check each still says what its "
+                     "test checks):")
+        lines.extend(f"    {r['page']}: {r['rule']} ({', '.join(r['tests'])})" for r in summary["rules_to_recheck"])
     for label, key in (("New Call entries", "new_calls"), ("New rule opt-outs", "new_opt_outs"),
                        ("New review-only enforcers", "new_reviews")):
         if summary[key]:
@@ -2115,14 +2242,27 @@ def main(argv: list[str] | None = None) -> int:
         changed = sync(root)
         print("\n".join(f"updated {c}" for c in changed) or "everything generated was already current")
         return 0
+    def local_only(num: str, kind: str = "records") -> None:
+        if remote is None and git(root, "remote").stdout.strip():
+            claimed = num if kind == "records" else f"{num} ({kind})"
+            print(f"note: {claimed} is claimed in this clone only, so another clone can take the same number. Set "
+                  f"RESERVE_REMOTE in {SETTINGS_FILE}, or pass --remote <remote>, so every clone claims through one "
+                  "remote.", file=sys.stderr)
     if args.cmd == "new":
-        print(new(root, args.title, args.area, remote, draft=args.draft).relative_to(root))
+        path = new(root, args.title, args.area, remote, draft=args.draft)
+        print(path.relative_to(root))
+        if not args.draft:
+            local_only(path.name[:4])
         return 0
     if args.cmd == "finalize":
-        print(finalize(root, args.file, remote).relative_to(root))
+        path = finalize(root, args.file, remote)
+        print(path.relative_to(root))
+        local_only(path.name[:4])
         return 0
     if args.cmd == "reserve":
-        print(reserve(root, args.kind, remote))
+        num = reserve(root, args.kind, remote)
+        print(num)
+        local_only(num, args.kind)
         return 0
     if args.cmd == "renumber":
         renumber(root, args.file, remote)

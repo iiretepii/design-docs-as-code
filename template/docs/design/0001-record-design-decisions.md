@@ -11,14 +11,14 @@ In the context of {{PROJECT}}, built by people and AI agents who weren't there w
 
 ## Context
 
-Code shows what was built, not why, or what was considered and turned down. A log of decision records alone doesn't stay readable: in the project this setup grew out of, almost half of 173 records had been amended by later ones, so learning how one part worked could mean following a chain of 47 records. Its hand-kept index and back-links drifted from the records, and agents working in parallel gave different records the same number.
+Code shows what was built, not why, or what was considered and turned down. A log of decision records alone doesn't stay readable once records amend each other: learning how one part works means following chains of amendments. A hand-kept index and back-links drift from the records, and writers working in parallel can give different records the same number.
 
 ## Decision
 
 1. **Area pages say how things work now.** `architecture.md` is a short overview. Each area's page has its **Rules today** (one line per rule, citing its record and its test), its components and its data. A change to a rule edits its line in the same commit as the code.
 2. **Records say why,** for choices that are hard to reverse, cross areas, or trade one quality for another. A smaller call is a line in Rules today. Records are history: a changed decision is a new record that amends or supersedes the old one in its front matter.
 3. **The rest is generated** by `scripts/design_docs.py sync`: each record's header, the index, the plans list, and any path-scoped `.claude/rules/` pointers from area `paths:`.
-4. **Numbers are reserved through Git.** Writers in separate clones use the same reservation remote. Duplicate numbers also fail validation.
+4. **Numbers are claimed through Git, not picked.** Worktrees of one clone share their claims; separate clones share them only by claiming through one remote. Two files with one number fail the check.
 5. **The hook checks staged document integrity.** It checks metadata, links, generated parts, citations, and check references. Tests and review verify the code follows the rules.
 6. **Big changes get a plan:** options and a recommendation, the owner's calls, Proposed records and a phased plan, built only once the owner approves it.
 
@@ -34,4 +34,4 @@ The areas to start with: {{AREA_LIST}}.
 
 - A change to a rule carries a line of writing in the same commit; a real decision carries a short record.
 - Someone decides which area a rule or a record belongs to.
-- **Revisit** if an area page grows past about 3,000 words (split the area), or if the areas stop matching how work on {{PROJECT}} divides.
+- **Revisit** if an area page grows past about 4,000 words, where the check warns (split the area), or if the areas stop matching how work on {{PROJECT}} divides.

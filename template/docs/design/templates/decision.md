@@ -2,7 +2,6 @@
 status: Proposed
 date: YYYY-MM-DD
 area: <area>
-# also-applies-to: ["another-area"]
 # summary: "a fuller line for the index, when the title isn't enough (160 characters at most)"
 # rule: "none (only when an accepted decision sets no ongoing rule in Rules today)"
 builds-on: []
@@ -38,7 +37,6 @@ Front matter:
   "Superseded" and "amended by" aren't written here: they're worked out from the records that supersede or amend
   this one.
 - area: the slug of an area page, architecture-<area>.md.
-- also-applies-to: slugs for any additional areas whose pages cite this decision.
 - builds-on, amends, supersedes: the records this one builds on or changes, as ["0003", "0012"]. Say what it changed
   in brackets: ["0003 (the retry limit)"]. The links are written only here, on the newer record: sync shows them,
   notes and all, in the other records' headers and the index.

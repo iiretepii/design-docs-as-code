@@ -2,11 +2,11 @@
 
 Keep current design rules and their rationale next to the code. The kit generates navigation and checks document structure and references. Project tests verify behavior, and review keeps the rules aligned with what ships.
 
-It grew out of a project built mostly by AI agents, which reached 173 decision records in three weeks. Its first layout, a numbered log of records with a hand-kept index, became hard to use. These are observations from that one project:
+It grew out of one project, built mostly by AI agents, which wrote 173 decision records in three weeks (2026-11-21 to 2026-12-12). Its first layout, a numbered log of records with a hand-kept index, became hard to use. An outside review measured the project on 2026-12-13. The figures describe that one project, so read them as what went wrong there, not as rates to expect:
 
-- **Records were amended faster than anyone could read them.** 79 of the 173 (46%) had been amended by later records, 25 of them by three or more. Working out one part's current rules could mean following a chain of up to 47 records, and the records came to 210,000 words, more than the code.
+- **Records were amended faster than anyone could read them.** 79 of the 173 (46%) had been amended by later records, 25 of them by three or more. Finding a record's current state meant reading one record for the median record, nine or more for one record in ten, and 47 at worst. One question, how charging sessions are closed, took 23 records and 33,000 words to answer. The records came to 210,000 words, more than the 183,000 words of code.
 - **The hand-kept links drifted.** For 20 records, the record and the index named different amending records.
-- **Parallel agents collided.** On one day, agents working in parallel wrote two different records numbered 0174 and three different migrations numbered 059.
+- **Parallel agents collided.** On one day, agents on separate branches wrote two different records numbered 0174 and three different migrations numbered 059.
 
 This version keeps what worked and changes the rest:
 
@@ -101,11 +101,11 @@ The part of an area page that matters most:
 - **Lists sort by the name people gave things, then by the date they were added.** Call (2026-12-14): owner preference ("always alphabetical first"). Test: `tests/test_lists.py::test_sort_order`.
 ```
 
-- **One line per rule,** stated as the rule, not as history. "Sessions close after 6 hours", not "0015 said 8 hours, but 0031 changed it".
+- **One line per rule,** stated as the rule, not as history. "Sessions close after 6 hours", not "0015 said 8 hours, but 0031 changed it". Every list item under the heading is a rule, whether it starts with `-`, `*`, `+` or a number, so none slips past the check.
 - **Each current rule cites an Accepted record in effect.** Use an optional `## Proposed rules` section for planned or partially shipped changes and keep the current behavior in Rules today. When a record is amended, update the affected lines and cite the amending record there.
-- **An Accepted record appears in its own area's Rules today** unless it explicitly sets `rule: "none (<reason>)"` for a decision with no ongoing rule. Declare further areas in `also-applies-to: ["<area>"]` before they cite it.
+- **An Accepted record appears in its own area's Rules today** unless it explicitly sets `rule: "none (<reason>)"` for a decision with no ongoing rule. Other areas' pages may cite it too.
 - **Give important rules a stable ID** with an optional `Rule ID:` followed by a backticked identifier such as `billing.retry-limit`. The checker rejects duplicate IDs in current rules.
-- **A test where one fits,** written as `Test:` and a backticked path, with `::name` if you like. Python symbols must resolve to class or function definitions. Other languages get a text check. The reference check leaves test collection, assertions, and behavior to the project's test runner.
+- **A test where one fits,** written as `Test:` and a backticked path, with `::name` if you like. In a Python file the name must be a class or function definition, nested as written, and not marked to always skip or fail (`@pytest.mark.skip`, `xfail`, `@unittest.skip`; `skipif` is fine). In other languages the name must appear outside comments. The check doesn't run the test or read what it asserts: that's for the project's test runner and its reviewers.
 - **Small calls go here too:** an order, a colour or a label. Tag them `Call (YYYY-MM-DD): <reason>` so they cost no record, carry provenance for future agents, and stand out in code review.
 
 ## A decision record
@@ -150,10 +150,10 @@ python3 scripts/design_docs.py new "Use SQLite for local storage" --area core
 
 This claims the next number and writes `docs/design/NNNN-use-sqlite-for-local-storage.md` from the template.
 
-- **How a claim works:** it's a git ref, `<RESERVE_REF_PREFIX>/records/NNNN` (default `refs/design-docs/records/NNNN`), created only if it doesn't exist yet. Git refs are shared by every worktree of a clone, so two agents on one machine can't take the same number.
+- **How a claim works:** it's a git ref, `<RESERVE_REF_PREFIX>/records/NNNN` (default `refs/design-docs/records/NNNN`), created only if it doesn't exist yet. Git refs are shared by every worktree of one clone, so agents in worktrees of one clone can't take the same number. Separate clones share nothing until they claim through one remote (next point), and without one, `new` and `reserve` say the number was claimed in this clone only. Numbers used by files on any local or remote-tracking branch are skipped too, so a record numbered by hand on a fetched branch isn't claimed again.
 - **With `--remote origin`,** or `"RESERVE_REMOTE": "origin"` in `docs/design/settings.json`, the allocator checks the remote's claims and numbered files on its default branch. It pushes a unique claim object only to an absent ref. For cross-clone coordination, have every writer reserve on the same writable remote before publishing and keep those refs. Use the duplicate check on the merge result as a backstop. If the host restricts custom top-level refs, try a supported namespace such as `refs/notes/design-docs`.
 - **Offline or sandboxed agents** can write `draft-<slug>.md` with `new --draft`. `check --allow-drafts` skips the draft-presence error while checking the rest of the docs. Run `finalize` against the shared remote before integrating. `--local` limits coordination to the current clone. The allocator reports an exhausted range before it creates an ID wider than the configured format.
-- **The check fails on two files with one number** anyway: the backstop for work done without the script. `python3 scripts/design_docs.py renumber docs/design/NNNN-title.md` moves one of them to the next free number, updates links (both label and target), runs `sync`, and lists any remaining ambiguous bare-number mentions.
+- **The check fails on two files with one number** anyway: the backstop for work done without the script, and for clones that didn't claim through one remote, which can still choose the same number. `python3 scripts/design_docs.py renumber docs/design/NNNN-title.md` moves one of them to the next free number, updates links (both label and target), runs `sync`, and lists any remaining ambiguous bare-number mentions.
 - **Parallel PRs and generated-block conflicts:** configure this merge driver in the Git environment that performs the merge. The driver handles generated blocks and surfaces ordinary text conflicts:
 
   ```bash
@@ -161,7 +161,7 @@ This claims the next number and writes `docs/design/NNNN-use-sqlite-for-local-st
   echo "docs/design/*.md merge=design-docs" >> .gitattributes
   ```
 
-  Then run `python3 scripts/design_docs.py sync` after merging to regenerate exact blocks.
+  Then run `python3 scripts/design_docs.py sync` after merging to regenerate exact blocks. Git runs a merge driver only where it's configured, for a merge or rebase on that machine. GitHub's merge button and merge queue don't run it, so when generated blocks conflict in a pull request, merge or rebase locally, then sync.
 - **Other numbered files** work the same way. Add a kind to `NUMBERED` in the settings file, for example `{"NUMBERED": {"migrations": ["app/sql/[0-9][0-9][0-9]_*.sql", 3]}}`. `python3 scripts/design_docs.py reserve migrations` claims the next migration number.
 
 ## The rules
@@ -191,15 +191,20 @@ A change too big for one record goes through these steps:
 ## How agents follow it
 
 - **`AGENTS.md`** (with `CLAUDE.md` importing `@AGENTS.md`) carries the rules in one place: read the area's Rules today first, change it in the same commit, claim numbers, records are history, raise conflicts, plan big changes. Keep it focused on instructions the project needs and link to the relevant area pages.
-  - **Conventions live on the area pages,** not in `AGENTS.md`. The template's has a table of which page to read for which work, and a few **hard lines**: the rules that hold everywhere and cost most when broken. Each hard line is also a rule on its page, with a test. In the project the kit came from, moving the conventions out halved the file, to about 1,000 words.
+  - **Conventions live on the area pages,** not in `AGENTS.md`. The template's has a table of which page to read for which work, and a few **hard lines**: the rules that hold everywhere and cost most when broken. Each hard line is also a rule on its page, with a test. In the project the kit came from, moving the conventions out cut the file from 2,193 words to 1,011 (2026-12-14).
 - **Path-scoped context (`paths:` + `context`):** add optional `paths: ["src/billing/**"]` front matter to an area page. Then:
   - `python3 scripts/design_docs.py context <files...>` (or `--diff main`, `--json`) gives an agent the matching area's current rules, a labeled list of proposed rules, Y-statements of ADRs cited in those files, and decisions that reference those tests;
   - with `"SYNC_CLAUDE_RULES": true` (off by default), `python3 scripts/design_docs.py sync` writes `.claude/rules/design-<area>.md` pointers and removes obsolete generated pointers.
+
+  Without `paths:`, `context` lists only the records cited in the files, and says that no area matched them.
 - **The citations in code** (`ADR 0009`, `ADR-0009`, or `ADRs 0009, 0014`) tell an agent which records apply to what it's changing.
 - **The pre-commit hook and CI** catch structural problems, including missed syncs, orphaned Accepted records, invalid rule citations, missing check references, and duplicate numbers.
-- **Human review alignment (`check --diff main`):** compares against the merge base and prints affected areas, cited ADRs, and the locations of added `Call (...)`, `rule: none (...)`, and `review (...)` lines. Fetch the base history before using this command in a shallow checkout. Behavior changes and the need for updates remain reviewer decisions.
+- **Human review alignment (`check --diff main`):** compares against the merge base and prints affected areas, cited ADRs, and the locations of added `Call (...)`, `rule: none (...)`, and `review (...)` lines. It also lists rules whose cited test changed while their area page didn't, so a reviewer can confirm each rule still says what its test checks. Fetch the base history before using this command in a shallow checkout. Behavior changes and the need for updates remain reviewer decisions.
 
-To evaluate this workflow on your project, give readers the same tasks with an ADR index and with area rules plus `context`. Measure correct answers, regressions caught, review effort, and time or tokens.
+## Not proven yet
+
+- **That area pages stay right.** In the project this came from, agents checking each area against its code (2026-12-14) found 31 errors in the pages' Components and Tables, written earlier. The check now catches a Components path that matches no file, but not a wrong description.
+- **That agents do better with them.** Nobody has measured whether agents answer more correctly, or break fewer rules, with area pages and `context` than with a record index. To find out on your project, give agents the same tasks both ways, and compare correct answers, regressions caught, review effort, and time or tokens.
 
 ## Keep it checked
 
@@ -209,15 +214,17 @@ To evaluate this workflow on your project, give readers the same tasks with an A
 - every link in front matter names a record that exists, nothing amends or supersedes a rejected record, nothing both amends and supersedes the same record, and `supersedes` has no cycles;
 - no two records, or two files of any kind in `NUMBERED`, share a number, and no unfinalized `draft-*.md` records remain (unless `--allow-drafts`);
 - the generated parts (headers, index, plans, and any `.claude/rules/` pointers) are what sync would write;
-- every area page is linked from the overview, links back, and has Rules today. Its current rules cite Accepted records that apply to that area or a dated `Call (YYYY-MM-DD): <reason>`, and any check references resolve;
+- every area page is linked from the overview, links back, and has Rules today. Each current rule cites an Accepted record in effect or a dated `Call (YYYY-MM-DD): <reason>`, and its check references resolve. Each backticked path in the page's Components table matches the end of a tracked file;
 - each new record fits the length limits. An Accepted record names `enforced-by` and appears under its own area's current rules, unless it sets `rule: "none (<reason>)"`;
-- every plan has a known status, valid date, and existing records, and a finished plan lists no Proposed records;
+- every plan has a known status, valid date, and existing records, its `- **Status:**` line agrees with its front matter, and a finished plan lists no Proposed records;
 - every link between the docs resolves;
 - every `ADR NNNN` cited in tracked or untracked non-ignored files exists.
 
 It warns when a page exceeds 4,000 words, an open plan has no Proposed records left, or code cites a superseded or rejected record. `check --untested` lists current rules without check references. JSON reports Accepted records with file references under `records_with_check_references` and review-only records separately.
 
 Use `check --staged` to validate the exact files staged for a commit. Add `--history-base <ref>` to guard the decision text and existence of records already Accepted at the merge base. Generated headers and the owner's calls and As built sections can still be updated.
+
+**What it doesn't check.** It doesn't run tests or read what they assert, so a rule can cite a real test that checks something else. It can't tell when a rule's words stop matching the code, when two rules contradict each other, or when a commit changes behavior without touching a page: `check --diff` lists the rules whose tests changed, but someone has to read them. A Components path counts as found when any tracked file ends with it. Accepted records' text is guarded only where `--history-base` runs: the workflow from `--ci github` runs it on pull requests, but the local hook and a direct push to the default branch don't.
 
 Run it wherever the project runs its checks:
 
@@ -281,7 +288,7 @@ Then `git diff` shows every change. Three things are left to do by hand:
 
 Each project has its own copy of `scripts/design_docs.py`. `python3 scripts/design_docs.py --version` reports the kit version. Keep project settings in `docs/design/settings.json` so you can replace the script without copying settings between versions. Supported overrides include `TITLE_MAX`, `MAX_WORDS`, `PAGE_WORDS`, `RESERVE_REMOTE`, `RESERVE_REF_PREFIX`, `SYNC_CLAUDE_RULES`, and extra `NUMBERED` kinds. `adopt` manages `LEGACY_RECORDS`. Move any older script-level overrides into the JSON file before upgrading. Existing projects can retain their `STRICT_FROM` cutoff for compatibility.
 
-When upgrading an installed 2.2 hook, change its command to `python3 scripts/design_docs.py check --staged || exit 1`. Move any Proposed rule out of Rules today, declare cross-area references, and update consumers of the old `test_enforced` JSON field. See [the changelog](CHANGELOG.md) for release notes.
+When upgrading an installed 2.2 hook, change its command to `python3 scripts/design_docs.py check --staged || exit 1`. Move any Proposed rule out of Rules today, and update consumers of the old `test_enforced` JSON field. See [the changelog](CHANGELOG.md) for release notes.
 
 ## Writing them
 
