@@ -125,6 +125,7 @@ def main() -> int:
         "AREA_ROWS": "\n".join(f"| [{a['name']}]({a['page']}) | {a['scope'] or '…'} |" for a in areas),
         "AREA_LIST": words_list([f"[{a['name']}]({a['page']})" for a in areas]),
         "LAST_AREA": areas[-1]["slug"],
+        "AREA_TABLE": "\n".join(f"| {a['scope'] or a['name']} | `{a['slug']}` |" for a in areas),
     }
 
     design.mkdir(parents=True, exist_ok=True)

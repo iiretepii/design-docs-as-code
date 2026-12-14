@@ -146,6 +146,7 @@ This claims the next number and writes `docs/design/NNNN-use-sqlite-for-local-st
 
 - **How a claim works:** it's a git ref, `refs/design-docs/records/NNNN`, created only if it doesn't exist yet. Git refs are shared by every worktree of a clone, so two agents on one machine can't take the same number.
 - **With `--remote origin`,** or `RESERVE_REMOTE = "origin"` at the top of the script, the claim is also pushed, with `--force-with-lease` set so it fails if someone else has the number. That covers agents working from other clones and cloud agents. The remote has to accept refs outside branches and tags. A plain bare repository does, and the kit's tests use one; check your host before relying on it. These refs aren't fetched by a normal `git fetch`, so they don't clutter anyone's branches.
+- **A claim made offline** with `--local`, when `RESERVE_REMOTE` is set, lives only in your clone. Push its ref with the commit that adds the record, `git push origin main refs/design-docs/records/NNNN`, or another clone can take the number; `new` reminds you.
 - **The check fails on two files with one number** anyway: the backstop for work done without the script. `python3 scripts/design_docs.py renumber docs/design/NNNN-title.md` moves one of them to the next free number. It updates links that name the file and lists the other places that mention the old number, since only a person can tell which record those mean.
 - **Other numbered files** work the same way. Add a kind to `NUMBERED` at the top of the script, for example `"migrations": ("app/sql/[0-9][0-9][0-9]_*.sql", 3)`. `python3 scripts/design_docs.py reserve migrations` then claims the next migration number, and the check fails on a repeated one.
 
@@ -153,7 +154,7 @@ This claims the next number and writes `docs/design/NNNN-use-sqlite-for-local-st
 
 1. **Same commit.** A change to how an area works updates its Rules today in the same commit as the code, and a real decision brings its record.
 2. **Records are history.** An accepted record's text isn't rewritten. A changed decision is a new record that amends or supersedes it.
-3. **Generated means generated.** Nobody edits a generated block. After a merge conflict inside one, keep either side and run `python3 scripts/design_docs.py sync`.
+3. **Generated means generated.** Nobody edits a generated block. After a merge conflict inside one, keep either side and run `python3 scripts/design_docs.py sync`. A block sits between `<!-- BEGIN GENERATED … -->` and `<!-- END GENERATED … -->` comments: a Markdown viewer with raw HTML turned off shows them as text, so a viewer you build for the docs should hide HTML comments.
 4. **Numbers are claimed** with `new` or `reserve`, never picked by hand.
 5. **Proposed becomes Accepted when built,** with "As built" and `enforced-by`.
 6. **Conflicts are raised first.** A request that conflicts with an accepted record, or a rule in Rules today, is pointed out before it's done.
@@ -176,10 +177,11 @@ A change too big for one record goes through these steps:
 ## How agents follow it
 
 - **`CLAUDE.md`** (and `AGENTS.md` for other agents) carries the rules in a few lines: read the area's Rules today first, change it in the same commit, claim numbers, records are history, raise conflicts, plan big changes. Keep the file short and let it point at the docs: agents follow a short file better than a long one.
+  - **Conventions live on the area pages,** not in `CLAUDE.md`. The template's has a table of which page to read for which work, and a few **hard lines**: the rules that hold everywhere and cost most when broken. Each hard line is also a rule on its page, with a test. In the project the kit came from, moving the conventions out halved the file, to about 1,000 words.
 - **The area pages** are what an agent reads before a change. Rules today are short enough to read whole.
 - **The citations in code** tell an agent which records apply to what it's changing.
 - **The pre-commit hook and CI** catch what an agent forgets: a missed sync, a rule citing an old record, a test that was renamed, a number taken twice.
-- **Optional:** where your agent supports instructions scoped to paths (Claude Code's `.claude/rules/` files with `paths:`), point each area's code at its page, so editing the code loads the area's rules.
+- **Optional:** where your agent supports instructions scoped to paths (Claude Code's `.claude/rules/` files with `paths:`), point each area's code at its page, so reading the code loads a reminder to read the area's rules. Point, don't copy: a file that says "read Rules today in `architecture-<area>.md`" and repeats only the area's hard line can't drift from the page.
 
 ## Keep it checked
 
@@ -195,7 +197,7 @@ A change too big for one record goes through these steps:
 - every link between the docs resolves;
 - every `ADR NNNN` cited in tracked files exists.
 
-It warns, without failing, when an area page or the overview passes 3,000 words, or code cites a superseded record. It doesn't judge whether a rule is right, or which area something belongs to: those are for review.
+It warns, without failing, when an area page or the overview passes 4,000 words, or code cites a superseded record. Rules today are what fill a page, so split the area rather than trim its rules. When it passes, it counts the rules and how many name no test; `check --untested` lists those, the first place to look for a rule that guards something and isn't pinned. It doesn't judge whether a rule is right, or which area something belongs to: those are for review.
 
 Run it wherever the project runs its checks:
 
@@ -250,7 +252,11 @@ Then `git diff` shows every change. Three things are left to do by hand:
 
 - the README's and `CLAUDE.md`'s wording;
 - the old `check_design_docs.py` and its test;
-- filling in each area's Rules today from its records. That's the work that pays.
+- filling in each area's Rules today from its records. That's the work that pays. adopt's report lists what a status said beyond its links (a status that also named its amendments keeps only its first word, like "Accepted"), so an "on hold" isn't lost.
+
+## Updating a copy of the script
+
+Each project has its own copy of `scripts/design_docs.py`; `python3 scripts/design_docs.py --version` names the kit's version it came from. Fix a defect in the kit first, with a test, then copy the script into each project again and set its settings at the top (`STRICT_FROM`, `PAGE_WORDS`, `RESERVE_REMOTE`, `NUMBERED`) back to the project's.
 
 ## Writing them
 

@@ -13,3 +13,17 @@ Start with `README.md` and `docs/design/architecture.md`.
 - Big changes are designed before they're built: options and a recommendation first, then the owner's calls as numbered questions, then Proposed records and a phased plan (`docs/design/templates/plan.md`). Build only after the owner approves the plan.
 - When code follows from a record, cite it in a comment, e.g. `(ADR NNNN)` with its number.
 - Run `python3 scripts/design_docs.py sync` and then `check` before committing; the check must pass.
+
+## Where the rules are
+
+Each area's conventions are its page's **Rules today**, not lines here. Read the page before changing the area:
+
+| Working on | Area page |
+|---|---|
+{{AREA_TABLE}}
+
+## Hard lines
+
+The few rules that hold everywhere and cost most when broken. Each is also a rule on its area's page, with a test.
+
+- _None yet: add one when a rule must never be broken, whatever area the work is in._

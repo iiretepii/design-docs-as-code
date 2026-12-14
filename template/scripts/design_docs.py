@@ -2,6 +2,8 @@
 """Keep the design docs in step: decision records, area pages, plans and the index.
 
     python3 scripts/design_docs.py check        exits 1 and lists what's wrong (the default)
+    python3 scripts/design_docs.py check --untested
+                                                also lists the rules that cite no test
     python3 scripts/design_docs.py sync         rewrites the generated parts from the front matter
     python3 scripts/design_docs.py new "The decision, as a sentence" --area <area>
                                                 claims the next number and writes a record from the template
@@ -19,7 +21,11 @@ A number is claimed through git, as a ref (refs/design-docs/<kind>/<number>) tha
 working in worktrees of one clone can't take the same number. With --remote, or RESERVE_REMOTE below, the claim is
 pushed too, for agents working from other clones.
 
-Needs Python 3.9 or later. reserve, new and renumber also need git.
+A claim made with --local, when RESERVE_REMOTE is set, exists only in this clone: push its ref with the commit
+(git push origin <branch> refs/design-docs/records/NNNN), or another clone can take the number.
+
+Needs Python 3.9 or later. reserve, new and renumber also need git. Copied from design-docs-as-code, version
+KIT_VERSION below: fix a defect in the kit first, then copy the script again and keep your settings.
 """
 from __future__ import annotations
 
@@ -35,10 +41,11 @@ import uuid
 from pathlib import Path
 
 # ---- Settings a project may change -------------------------------------------------------------------------------
+KIT_VERSION = "2.1"         # the kit's version this copy came from; `--version` prints it
 TITLE_MAX = 160             # characters in a record's title or summary: its line in the index
 MAX_WORDS = 600             # words in a record, not counting its header, the owner's calls or "As built"
 STRICT_FROM = "0000-00-00"  # records dated before this skip the title, word and enforced-by rules (adopt sets it)
-PAGE_WORDS = 3000           # an area page or the overview past this gets a warning
+PAGE_WORDS = 4000           # an area page or the overview past this gets a warning: split the area, not its rules
 RESERVE_REMOTE = None       # e.g. "origin": claim numbers there as well, for agents working from other clones
 NUMBERED = {                # kind: (its files, relative to the project; digits). Two files of a kind can't share one.
     "records": ("docs/design/[0-9][0-9][0-9][0-9]-*.md", 4),
@@ -513,6 +520,23 @@ def _rules(text: str) -> list[str] | None:
     return bullets
 
 
+def _real_rules(rules: list[str] | None) -> list[str]:
+    """The rules of a page, without its "_None yet._" placeholder."""
+    return [b for b in rules or [] if b[2:].strip() != NONE_YET]
+
+
+def untested(root: Path) -> list[tuple[str, str]]:
+    """Each rule in Rules today that names no test: (its page, the rule's first 100 characters)."""
+    m, out = Model(Path(root)), []
+    for a in m.areas:
+        p = m.design / a.page
+        rules = _rules(read(p)) if p.exists() else None
+        for b in _real_rules(rules):
+            if not re.search(r"\bTests?:", b):
+                out.append((a.page, b[2:102]))
+    return out
+
+
 def tracked_files(root: Path) -> list[Path] | None:
     res = git(root, "ls-files", "-z")
     if res.returncode:
@@ -766,6 +790,8 @@ def new(root: Path, title: str, area: str, remote: str | None) -> Path:
     text = re.sub(r"^area: .*$", f"area: {area}", text, count=1, flags=re.M)
     write(path, text)
     sync(root)
+    if RESERVE_REMOTE and not remote:
+        print(f"note: {num} is claimed in this clone only; push refs/design-docs/records/{num} with the commit")
     return path
 
 
@@ -957,6 +983,25 @@ def _own_status(v1: str) -> str:
     return f"{word} — {note}" if note and colon else (f"{word} {note}" if note else word)
 
 
+def _dropped_note(v1: str) -> str:
+    """What an old status said of its own record that _own_status leaves out: a status that also named its
+    amendments keeps only its first word, so "Accepted (amended by 0104: …); on hold since 2026-12-06" loses "on
+    hold since 2026-12-06". Brackets and parts that name a record are what the links now carry; the rest is
+    returned, for adopt to report."""
+    v = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", _unlink(v1)).strip()
+    if first_word(v) == "Superseded" or ("amended by" not in v.lower() and "superseded by" not in v.lower()):
+        return ""  # a whole record superseded keeps nothing of its own: "It was Accepted" is history
+    v = v[len(first_word(v)):]
+    while True:  # innermost brackets first
+        out = re.sub(r"\([^()]*\)", lambda g: "" if re.search(r"\b0\d{3}\b", g.group(0)) else g.group(0), v)
+        out = re.sub(r"\(([^()]*)\)", r"\1", out) if out == v else out
+        if out == v:
+            break
+        v = out
+    kept = [p.strip(" ,.;:—-") for p in re.split(r";|\. ", v) if not re.search(r"\b0\d{3}\b", p)]
+    return "; ".join(p for p in kept if len(p.split()) >= 2)
+
+
 def adopt(root: Path) -> None:
     d = root / "docs" / "design"
     readme_path = d / "README.md"
@@ -1115,9 +1160,12 @@ def adopt(root: Path) -> None:
         report.append(f"no area could be worked out for {', '.join(unplaced)}; they were put under {fallback!r}: "
                       "check them")
 
-    odd, summaries, dates = [], 0, []
+    odd, summaries, dates, dropped = [], 0, [], []
     for n, o in old.items():
         status = _own_status(o["header"].get("Status", "Accepted"))
+        lost = _dropped_note(o["header"].get("Status", ""))
+        if lost:
+            dropped.append(f"{n} ({lost})")
         if first_word(status) not in OWN_STATUSES:
             odd.append(f"{n} ({status})")
         date = re.search(r"\d{4}-\d{2}-\d{2}", o["header"].get("Date", ""))
@@ -1131,6 +1179,9 @@ def adopt(root: Path) -> None:
             front[k] = [x + (f" ({notes[(n, k, x)]})" if notes.get((n, k, x)) else "") for x in sorted(fwd[n][k])]
         write(o["path"], dump_front(front, RECORD_KEYS) + "\n" + o["h1"] + "\n\n" + o["body"])
     report.append(f"{len(old)} records moved to front matter; {summaries} keep their index line as a summary")
+    if dropped:
+        report.append(f"{len(dropped)} statuses also named their amendments, so they kept only their first word; "
+                      "what else they said, to carry into Rules today where it's still true: " + "; ".join(dropped))
     if odd:
         report.append("statuses that aren't Proposed, Accepted or Rejected, to set by hand: " + ", ".join(odd))
 
@@ -1224,7 +1275,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent,
                     help="the project (default: the folder above scripts/)")
     sub = ap.add_subparsers(dest="cmd")
-    sub.add_parser("check")
+    ap.add_argument("--version", action="version", version=f"design-docs-as-code {KIT_VERSION}")
+    sub.add_parser("check").add_argument("--untested", action="store_true",
+                                         help="also list the rules in Rules today that cite no test")
     sub.add_parser("sync")
     sub.add_parser("adopt")
     for name in ("new", "reserve", "renumber"):
@@ -1269,7 +1322,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{len(errors)} problem(s) in {root / 'docs' / 'design'}")
         return 1
     m = Model(root)
-    print(f"design docs OK: {len(m.records)} records, {len(m.areas)} areas, {len(m.plans)} plans")
+    loose = untested(root)
+    if getattr(args, "untested", False):
+        for page, rule in loose:
+            print(f"untested: {page}: {rule}")
+    rules = sum(len(_real_rules(_rules(read(m.design / a.page)))) for a in m.areas if (m.design / a.page).exists())
+    print(f"design docs OK: {len(m.records)} records, {len(m.areas)} areas, {len(m.plans)} plans; "
+          f"{rules} rules, {len(loose)} without a test")
     return 0
 
 

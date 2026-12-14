@@ -95,6 +95,17 @@ class NewProject(Base):
         self.assertIn("design_docs.py check", (self.p.root / ".git" / "hooks" / "pre-commit").read_text())
         self.assertIn("## Design decisions", (self.p.root / "CLAUDE.md").read_text())
 
+    def test_claude_md_points_at_the_area_pages_and_has_hard_lines(self):
+        text = (self.p.root / "CLAUDE.md").read_text()
+        self.assertIn("## Where the rules are", text)
+        self.assertIn("| the main features | `core` |", text)
+        self.assertIn("## Hard lines", text)
+        self.assertNotIn("{{", text)
+
+    def test_the_script_says_which_kit_it_came_from(self):
+        out = self.p.dd("--version").stdout
+        self.assertRegex(out, r"^design-docs-as-code \d+\.\d+")
+
     def test_it_never_overwrites(self):
         out = run(PY, KIT / "new-project.py", self.p.root, "--name", "Again", check=False)
         self.assertNotEqual(out.returncode, 0)
@@ -318,6 +329,21 @@ class Rules(Base):
         self.assertIn("a rule cites 0002, which is Superseded by 0003", joined)
         self.assertIn("a rule cites no record: **Rule three", joined)
         self.assertIn("a rule's test is missing (tests/test_missing.py doesn't exist)", joined)
+
+    def test_check_counts_the_rules_without_a_test_and_lists_them_when_asked(self):
+        self.p.record("0002", "a-rule")
+        page = self.p.design / "architecture-core.md"
+        page.write_text(page.read_text().replace(
+            "- _None yet._",
+            "- **Pinned.** Why: [0002](0002-a-rule.md). Test: `scripts/design_docs.py::sync`.\n"
+            "- **Loose.** Why: [0002](0002-a-rule.md)."))
+        self.p.sync()
+        out = self.p.dd("check").stdout
+        self.assertIn("2 rules, 1 without a test", out)
+        self.assertNotIn("untested:", out)
+        listed = self.p.dd("check", "--untested").stdout
+        self.assertIn("untested: architecture-core.md: **Loose.**", listed)
+        self.assertNotIn("Pinned", listed)
 
     def test_code_cites_records_that_exist(self):
         self.p.record("0002", "old-rule")
@@ -590,6 +616,19 @@ class Adopt(unittest.TestCase):
             self.assertIn('amends: ["0001 (one change.)", "0002 (another)"]', (d / "0004-r.md").read_text())
             self.assertIn('amends: ["0002 (a change)"]', (d / "0003-r.md").read_text())
             self.assertIn('amends: ["0002 (an older one)"]', (d / "0001-r.md").read_text())
+
+    def test_adopt_reports_what_a_status_said_besides_its_amendments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rows = "".join(f"| [{n}]({n}-r.md) | R{n} | Accepted |\n" for n in ("0001", "0002"))
+            old_project(root, rows, {
+                "0001-r.md": "# 0001. R0001\n\n- **Status:** Accepted (amended by [0002](0002-r.md): a change); on "
+                             "hold since 2026-11-05, waiting on a vendor\n- **Date:** 2026-11-01\n",
+                "0002-r.md": "# 0002. R0002\n\n- **Status:** Accepted\n- **Date:** 2026-11-02\n",
+            })
+            out = run(PY, root / "scripts" / "design_docs.py", "adopt", cwd=root).stdout
+            self.assertIn("0001 (on hold since 2026-11-05, waiting on a vendor)", out)
+            self.assertNotIn("0002 (", out.split("kept only their first word")[-1])
 
     def test_records_written_the_day_it_runs_keep_the_old_rules(self):
         with tempfile.TemporaryDirectory() as tmp:
