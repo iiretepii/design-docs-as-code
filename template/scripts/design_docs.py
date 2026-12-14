@@ -2,10 +2,14 @@
 """Keep the design docs in step: decision records, area pages, plans and the index.
 
     python3 scripts/design_docs.py check        exits 1 and lists what's wrong (the default)
+    python3 scripts/design_docs.py check --staged
+                                                validates the exact files in the Git index
     python3 scripts/design_docs.py check --untested
                                                 also lists the rules that cite no test
     python3 scripts/design_docs.py check --diff main
-                                                also prints an alignment summary for the diff against main
+                                                also prints an alignment summary against the merge base
+    python3 scripts/design_docs.py check --history-base main
+                                                also checks changes to Accepted decision text
     python3 scripts/design_docs.py sync         rewrites the generated parts from the front matter
     python3 scripts/design_docs.py context [files...] [--diff main] [--json]
                                                 prints the Rules today and ADR Y-statements that apply to those files
@@ -19,7 +23,8 @@
                                                 moves a record that collided onto the next free number
     python3 scripts/design_docs.py merge-driver BASE OURS THEIRS
                                                 git merge driver that auto-resolves conflicts in generated blocks
-    python3 scripts/design_docs.py adopt        moves docs from the old layout (header bullets, a hand-kept index)
+    python3 scripts/design_docs.py adopt [--dry-run]
+                                                moves docs from the old layout (header bullets, a hand-kept index)
 
 The generated parts sit between "<!-- BEGIN GENERATED name ... -->" and "<!-- END GENERATED name -->" lines: the
 plans and the index in README.md, each record's header, and any path-scoped .claude/rules/ files. Don't edit them
@@ -29,32 +34,36 @@ A number is claimed through git, as a ref (<RESERVE_REF_PREFIX>/<kind>/<number>)
 working in worktrees of one clone can't take the same number. With --remote, or RESERVE_REMOTE below, the claim is
 pushed too, for agents working from other clones.
 
-A claim made with --local, when RESERVE_REMOTE is set, exists only in this clone: push its ref with the commit
-(git push origin <branch> <RESERVE_REF_PREFIX>/records/NNNN), or another clone can take the number.
+A claim made with --local exists only in this clone. Use the same reservation remote for all writers
+that need to coordinate, or finalize an unnumbered draft when that remote is available.
 
-Needs Python 3.9 or later. reserve, new, finalize, renumber, merge-driver and --diff also need git. Copied from
-design-docs-as-code, version KIT_VERSION below: fix a defect in the kit first, then copy the script again and keep
-your settings.
+Needs Python 3.9 and Git 2.31 or later. Copied from design-docs-as-code, version KIT_VERSION below.
+Keep project settings in docs/design/settings.json so they survive upgrades.
 """
 from __future__ import annotations
 
 import argparse
+import ast
 import datetime
 import difflib
+import fnmatch
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 # ---- Settings a project may change -------------------------------------------------------------------------------
-KIT_VERSION = "2.2"         # the kit's version this copy came from; `--version` prints it
+KIT_VERSION = "2.3"         # the kit's version this copy came from; `--version` prints it
 TITLE_MAX = 160             # characters in a record's title or summary: its line in the index
 MAX_WORDS = 600             # words in a record, not counting its header, the owner's calls or "As built"
-STRICT_FROM = "0000-00-00"  # records dated before this skip the strict rules (adopt sets it)
+STRICT_FROM = "0000-00-00"  # compatibility with older projects that exempted records by date
 PAGE_WORDS = 4000           # an area page or the overview past this gets a warning: split the area, not its rules
 RESERVE_REMOTE = None       # e.g. "origin": claim numbers there as well, for agents working from other clones
 RESERVE_REF_PREFIX = "refs/design-docs"  # change to "refs/notes/design-docs" if a host restricts custom refs
@@ -63,6 +72,7 @@ NUMBERED = {                # kind: (its files, relative to the project; digits)
     "records": ("docs/design/[0-9][0-9][0-9][0-9]-*.md", 4),
     # "migrations": ("app/sql/[0-9][0-9][0-9]_*.sql", 3),
 }
+SETTINGS_FILE = Path("docs/design/settings.json")
 CITATION = re.compile(r"\bADRs?[-\s]+(\d{4}(?:\s*(?:,\s*and|and|,)\s*\d{4}(?![\d-]))*)\b")  # e.g. ADR NNNN, ADRs NNNN, MMMM; not a date
 SKIP_CITATIONS_IN = ("docs/design/",)       # paths whose citations aren't checked
 # -------------------------------------------------------------------------------------------------------------------
@@ -74,7 +84,7 @@ PLAN_STATUSES = ("proposed", "open", "on-hold", "finished")
 PLAN_GROUPS = (("open", "Open"), ("proposed", "Proposed, not started"), ("on-hold", "On hold"),
                ("finished", "Finished"))
 RECORD_KEYS = ("status", "date", "area", "summary", "rule", "builds-on", "amends", "supersedes", "related",
-               "enforced-by")
+               "enforced-by", "also-applies-to")
 AREA_KEYS = ("paths",)
 PLAN_KEYS = ("status", "date", "summary", "records")
 LINK_KEYS = (("builds-on", "Builds on", "Builds on"), ("amends", "Amends", "Would amend"),
@@ -85,6 +95,8 @@ NONE_YET = "_None yet._"
 BEGIN = "<!-- BEGIN GENERATED {name}: written by `python3 scripts/design_docs.py sync`; don't edit -->"
 END = "<!-- END GENERATED {name} -->"
 RULES_HEADING = re.compile(r"^## Rules today[ \t]*$", re.M)
+PROPOSED_HEADING = re.compile(r"^## Proposed rules[ \t]*$", re.M)
+RULE_ID = re.compile(r"\bRule ID:\s*`([a-z0-9]+(?:[._-][a-z0-9]+)*)`")
 RECORD_LINK = re.compile(r"\[(\d{4})\]\((\d{4}-[^)\s#]+\.md)(?:#[^)]*)?\)")
 SMALL_CALL = re.compile(r"\bCall\s*\((\d{4}-\d{2}-\d{2})\)\s*:\s*(\S.+)")
 RULE_OPT_OUT = re.compile(r"^none\s*\([^)]*\S[^)]*\)$", re.I)
@@ -177,7 +189,60 @@ def git(root: Path, *args: str, stdin: str | None = None) -> subprocess.Complete
     return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, input=stdin, env=env)
 
 
-# ---- Front matter: "key: value" lines and lists, a strict subset of YAML that any YAML reader also accepts ---------
+class ProjectError(ValueError):
+    """Invalid project input or a Git operation that could not be completed."""
+
+
+def settings(root: Path) -> SimpleNamespace:
+    values = dict(TITLE_MAX=TITLE_MAX, MAX_WORDS=MAX_WORDS, PAGE_WORDS=PAGE_WORDS, STRICT_FROM=STRICT_FROM,
+                  RESERVE_REMOTE=RESERVE_REMOTE, RESERVE_REF_PREFIX=RESERVE_REF_PREFIX, NUMBERED=NUMBERED,
+                  SYNC_CLAUDE_RULES=SYNC_CLAUDE_RULES, LEGACY_RECORDS=[])
+    path = root / SETTINGS_FILE
+    if not path.exists():
+        return SimpleNamespace(**values)
+    try:
+        data = json.loads(read(path))
+    except (ValueError, OSError) as e:
+        raise ProjectError(f"{SETTINGS_FILE}: {e}") from e
+    if not isinstance(data, dict):
+        raise ProjectError(f"{SETTINGS_FILE}: expected a JSON object")
+    for key, value in data.items():
+        if key not in values:
+            raise ProjectError(f"{SETTINGS_FILE}: unknown setting {key!r}")
+        if key == "RESERVE_REMOTE":
+            valid = value is None or (isinstance(value, str) and bool(value) and not value.startswith("-"))
+        elif key == "LEGACY_RECORDS":
+            valid = isinstance(value, list) and all(isinstance(n, str) and re.fullmatch(r"[0-9]{4}", n) for n in value)
+        elif key == "NUMBERED":
+            valid = isinstance(value, dict) and all(
+                re.fullmatch(r"[a-z0-9][a-z0-9-]*", kind) and kind != "records"
+                and isinstance(spec, list) and len(spec) == 2 and isinstance(spec[0], str) and spec[0]
+                and type(spec[1]) is int and spec[1] > 0 for kind, spec in value.items())
+            if valid:
+                value = {**NUMBERED, **value}
+        elif key == "RESERVE_REF_PREFIX":
+            valid = isinstance(value, str) and value.startswith("refs/") and bool(value.rstrip("/")[5:])
+        elif key == "STRICT_FROM":
+            valid = isinstance(value, str) and (value == "0000-00-00" or valid_date(value))
+        else:
+            valid = type(value) is type(values[key]) and (type(value) is not int or value > 0)
+        if not valid:
+            raise ProjectError(f"{SETTINGS_FILE}: invalid value for {key}")
+        values[key] = value
+    return SimpleNamespace(**values)
+
+
+def valid_date(value: str) -> bool:
+    if not DATE.fullmatch(value):
+        return False
+    try:
+        datetime.date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+# ---- Front matter: "key: value" lines and lists --------------------------------------------------------------------
 
 def parse_front(text: str) -> tuple[dict | None, str, list[str]]:
     """The front matter as a dict, the text after it, and any lines it couldn't read."""
@@ -207,6 +272,9 @@ def parse_front(text: str) -> tuple[dict | None, str, list[str]]:
             errors.append(f"can't read the front matter line {line!r}")
             continue
         key, value = m.group(1), (m.group(2) or "").strip()
+        if key in data:
+            errors.append(f"duplicate front matter key {key!r}")
+            continue
         if not value:
             data[key], list_key = [], key  # a list on the lines below, or nothing
             continue
@@ -347,6 +415,7 @@ class Record:
         self.own = first_word(self.status)
         self.date = str(f.get("date", "") or "")
         self.area = str(f.get("area", "") or "")
+        self.other_areas = _list(f.get("also-applies-to"))
         self.summary = str(f.get("summary", "") or "")
         self.rule = str(f.get("rule", "") or "")
         self.links: dict[str, list[str]] = {}
@@ -401,6 +470,7 @@ class Model:
     def __init__(self, root: Path):
         self.root = root
         self.design = root / "docs" / "design"
+        self.settings = settings(root)
         self.records: dict[str, Record] = {}
         self.duplicates: dict[str, list[str]] = {}
         for p in sorted(self.design.glob("[0-9][0-9][0-9][0-9]-*.md")):
@@ -573,9 +643,13 @@ class Model:
                 new, found = replace_block(text, "records", self.area_block(a))
                 if found:
                     out[p] = new  # keep legacy generated records block in sync, don't inject new ones
-            if SYNC_CLAUDE_RULES and a.paths:
+            if self.settings.SYNC_CLAUDE_RULES and a.paths:
                 out[self.root / ".claude" / "rules" / f"design-{a.slug}.md"] = self.claude_rule_file(a)
         return out
+
+    def managed_pointers(self) -> set[Path]:
+        return {p for p in (self.root / ".claude" / "rules").glob("design-*.md")
+                if p.is_file() and block_pattern("claude-rule").search(read(p))}
 
 
 def _runs(links: list[str], nums: list[str]) -> str:
@@ -605,9 +679,29 @@ def _resolve(root: Path, ref: str, strict: bool = False, allow_review: bool = Tr
         if s.lower() == "review":
             return 'give a reason in brackets, like "review (visual layout)"' if strict else None
     path, *names = s.split("::")
-    p = root / path
+    p = (root / path).resolve()
+    if not path or Path(path).is_absolute() or not p.is_relative_to(root.resolve()):
+        return "use a file path inside the project"
+    if any(not name.strip() for name in names):
+        return "write a name after each '::'"
     if not p.is_file():
         return f"{path} doesn't exist"
+    if not names:
+        return None
+    if p.suffix == ".py":
+        try:
+            scope = ast.parse(p.read_bytes(), filename=path)
+        except (SyntaxError, ValueError):
+            return f"{path} is not valid Python"
+        # A single name can refer to a unittest method; qualified names must be nested as written.
+        classes_and_functions = (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+        for name in names:
+            definition = next((node for node in ast.walk(scope)
+                               if isinstance(node, classes_and_functions) and node.name == name), None)
+            if definition is None:
+                return f"{path} has no {name} definition"
+            scope = definition
+        return None
     text = _strip_line_comments(p.read_text(encoding="utf-8", errors="ignore"))
     for name in names:
         if not re.search(r"\b" + re.escape(name) + r"\b", text):
@@ -615,13 +709,14 @@ def _resolve(root: Path, ref: str, strict: bool = False, allow_review: bool = Tr
     return None
 
 
-def _rules(text: str) -> list[str] | None:
-    m = RULES_HEADING.search(text)
+def _rules(text: str, heading: re.Pattern = RULES_HEADING) -> list[str] | None:
+    text = no_comments(text)
+    m = heading.search(text)
     if not m:
         return None
     rest = text[m.end():]
     nxt = re.search(r"^## ", rest, re.M)
-    section = no_comments(rest[: nxt.start()] if nxt else rest)
+    section = rest[: nxt.start()] if nxt else rest
     bullets: list[str] = []
     for line in section.split("\n"):
         if line.startswith("- "):
@@ -636,14 +731,19 @@ def _real_rules(rules: list[str] | None) -> list[str]:
     return [b for b in rules or [] if b[2:].strip() != NONE_YET]
 
 
-def untested(root: Path) -> list[tuple[str, str]]:
+def rule_tests(rule: str) -> tuple[bool, list[str]]:
+    marker = re.search(r"\bTests?:(.*)", rule)
+    return (True, re.findall(r"`([^`]+)`", marker.group(1))) if marker else (False, [])
+
+
+def untested(root: Path, model: Model | None = None) -> list[tuple[str, str]]:
     """Each rule in Rules today that names no test: (its page, the rule's first 100 characters)."""
-    m, out = Model(Path(root)), []
+    m, out = model or Model(Path(root)), []
     for a in m.areas:
         p = m.design / a.page
         rules = _rules(read(p)) if p.exists() else None
         for b in _real_rules(rules):
-            if not re.search(r"\bTests?:", b):
+            if not rule_tests(b)[1]:
                 out.append((a.page, b[2:102]))
     return out
 
@@ -659,6 +759,58 @@ def tracked_files(root: Path) -> list[Path] | None:
             seen.add(f)
             out.append(root / f)
     return out
+
+
+@contextmanager
+def staged_snapshot(root: Path):
+    """Materialize raw index blobs, without working-tree files or Git checkout filters."""
+    index = subprocess.run(["git", "-C", str(root), "ls-files", "--stage", "-z"], capture_output=True)
+    if index.returncode:
+        raise ProjectError("cannot read the Git index for --staged: " + os.fsdecode(index.stderr).strip())
+    with tempfile.TemporaryDirectory(prefix="design-docs-index-") as temp:
+        snapshot = Path(temp)
+        paths, links = [], []
+        with subprocess.Popen(["git", "-C", str(root), "cat-file", "--batch"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as blobs:
+            try:
+                for entry in filter(None, index.stdout.split(b"\0")):
+                    info, name = entry.split(b"\t", 1)
+                    mode, oid, stage = info.split()
+                    if stage != b"0":
+                        raise ProjectError("--staged cannot check an unmerged file: " + os.fsdecode(name))
+                    if mode not in (b"100644", b"100755", b"120000"):
+                        continue
+                    target = snapshot / os.fsdecode(name)
+                    blobs.stdin.write(oid + b"\n")
+                    blobs.stdin.flush()
+                    header = blobs.stdout.readline().split()
+                    if len(header) != 3 or header[1] != b"blob":
+                        raise ProjectError("cannot read staged file " + os.fsdecode(name))
+                    size = int(header[2])
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if mode == b"120000":
+                        links.append((target, os.fsdecode(blobs.stdout.read(size))))
+                    else:
+                        with target.open("wb") as out:
+                            while size:
+                                data = blobs.stdout.read(min(size, 1024 * 1024))
+                                if not data:
+                                    raise ProjectError("incomplete staged file " + os.fsdecode(name))
+                                out.write(data)
+                                size -= len(data)
+                        paths.append(target)
+                    if blobs.stdout.read(1) != b"\n":
+                        raise ProjectError("invalid staged file response for " + os.fsdecode(name))
+            finally:
+                blobs.stdin.close()
+                blobs.stdout.close()
+        if blobs.returncode:
+            raise ProjectError("Git could not read the staged files")
+        for target, dest in links:
+            if not Path(dest).is_absolute() and (target.parent / dest).resolve().is_relative_to(snapshot.resolve()):
+                target.symlink_to(dest)
+                paths.append(target)
+        yield snapshot, paths
 
 
 def _supersedes_cycles(m: Model) -> list[list[str]]:
@@ -692,10 +844,12 @@ def _supersedes_cycles(m: Model) -> list[list[str]]:
     return cycles
 
 
-def check(root: Path, allow_drafts: bool = False) -> tuple[list[str], list[str]]:
+def check(root: Path, allow_drafts: bool = False, *, files: list[Path] | None = None,
+          model: Model | None = None) -> tuple[list[str], list[str]]:
     """The problems (errors fail the check) and warnings, for the project at root."""
     root = Path(root)
-    m = Model(root)
+    m = model or Model(root)
+    cfg = m.settings
     d, E, W = m.design, [], []
     for name in ("README.md", "architecture.md"):
         if not (d / name).exists():
@@ -709,7 +863,8 @@ def check(root: Path, allow_drafts: bool = False) -> tuple[list[str], list[str]]
     for p in sorted(d.glob("architecture-*.md")):
         if p.name not in linked:
             E.append(f"{p.name} isn't linked from architecture.md")
-    cited_in_rules: set[str] = set()
+    cited_in_rules: set[tuple[str, str]] = set()
+    rule_ids: dict[str, str] = {}
     for a in m.areas:
         p = d / a.page
         if not p.exists():
@@ -725,33 +880,52 @@ def check(root: Path, allow_drafts: bool = False) -> tuple[list[str], list[str]]
         bullets = _rules(text)
         if bullets is None:
             E.append(f"{a.page} has no '## Rules today' section")
-        for b in bullets or []:
-            if b.strip() == f"- {NONE_YET}":
-                continue
-            short = b[2:62] + ("…" if len(b) > 62 else "")
-            cited = RECORD_LINK.findall(b)
-            call = SMALL_CALL.search(b)
-            if not cited and not call:
-                E.append(f"{a.page}: a rule cites no record (or Call (YYYY-MM-DD): reason): {short}")
-            for n, fname in cited:
-                cited_in_rules.add(n)
-                if fname[:4] != n:
-                    E.append(f"{a.page}: link [{n}]({fname}) doesn't match the file's number {fname[:4]}: {short}")
-                if n not in m.records:
-                    E.append(f"{a.page}: a rule cites {n}, which doesn't exist: {short}")
-                elif m.state(m.records[n]) not in IN_EFFECT:
-                    E.append(f"{a.page}: a rule cites {n}, which is {m.status_text(m.records[n], False, True)}: "
-                             f"cite the record in effect: {short}")
-            for part in re.findall(r"\bTests?:(.*)", b):
-                for ref in re.findall(r"`([^`]+)`", part):
+        for active, rules in ((True, bullets), (False, _rules(text, PROPOSED_HEADING))):
+            for b in _real_rules(rules):
+                short = b[2:62] + ("…" if len(b) > 62 else "")
+                cited = RECORD_LINK.findall(b)
+                call = SMALL_CALL.search(b)
+                if not cited and not call:
+                    E.append(f"{a.page}: a rule cites no record (or Call (YYYY-MM-DD): reason): {short}")
+                if call and not valid_date(call.group(1)):
+                    E.append(f"{a.page}: invalid Call date {call.group(1)!r}: {short}")
+                rule_id = RULE_ID.search(b)
+                if "Rule ID:" in b and not rule_id:
+                    E.append(f"{a.page}: write a backticked rule ID, such as 'billing.retry-limit': {short}")
+                if active and rule_id:
+                    rid = rule_id.group(1)
+                    if rid in rule_ids:
+                        E.append(f"{a.page}: duplicate active rule ID {rid!r} (already used in {rule_ids[rid]})")
+                    rule_ids[rid] = a.page
+                for n, fname in cited:
+                    r = m.records.get(n)
+                    if fname[:4] != n:
+                        E.append(f"{a.page}: link [{n}]({fname}) doesn't match the file's number {fname[:4]}: {short}")
+                    if r is None:
+                        E.append(f"{a.page}: a rule cites {n}, which doesn't exist: {short}")
+                        continue
+                    state = m.state(r)
+                    if state not in IN_EFFECT:
+                        E.append(f"{a.page}: a rule cites {n}, which is {m.status_text(r, False, True)}: "
+                                 f"cite the record in effect: {short}")
+                    elif active and state == "proposed":
+                        E.append(f"{a.page}: a current rule cites Proposed record {n}; move it to '## Proposed rules'")
+                    elif active:
+                        cited_in_rules.add((a.slug, n))
+                    if a.slug != r.area and a.slug not in r.other_areas:
+                        E.append(f"{a.page}: record {n} belongs to area {r.area!r}; list {a.slug!r} in also-applies-to")
+                has_tests, refs = rule_tests(b)
+                if has_tests and not refs:
+                    E.append(f"{a.page}: write a backticked test or check reference after 'Test:': {short}")
+                for ref in refs:
                     missing = _resolve(root, ref, strict=False, allow_review=False)
                     if missing:
                         E.append(f"{a.page}: a rule's test is missing ({missing}): {short}")
         page_wc = words(no_comments(strip_blocks(text)))
-        if page_wc > PAGE_WORDS:
+        if page_wc > cfg.PAGE_WORDS:
             W.append(f"{a.page} is {page_wc} words: consider splitting the area")
     overview_wc = words(no_comments(strip_blocks(m.overview)))
-    if overview_wc > PAGE_WORDS:
+    if overview_wc > cfg.PAGE_WORDS:
         W.append(f"architecture.md is {overview_wc} words: the overview should stay short")
 
     # Unfinalized drafts.
@@ -761,7 +935,11 @@ def check(root: Path, allow_drafts: bool = False) -> tuple[list[str], list[str]]
                      f"`python3 scripts/design_docs.py finalize {p.relative_to(root)}` before committing")
 
     # Numbers: two files of a kind never share one.
-    for kind, (pattern, width) in NUMBERED.items():
+    for p in sorted(d.glob("*.md")):
+        prefix = re.match(r"^([0-9]+)-", p.name)
+        if prefix and len(prefix.group(1)) != 4:
+            E.append(f"{p.name}: record numbers are four digits")
+    for kind, (pattern, width) in cfg.NUMBERED.items():
         seen: dict[str, list[str]] = {}
         for p in sorted(root.glob(pattern)):
             n = p.name[:width]
@@ -779,6 +957,21 @@ def check(root: Path, allow_drafts: bool = False) -> tuple[list[str], list[str]]
             E.append(f"{m.records[cyc[0]].path.name} and {m.records[cyc[1]].path.name} supersede each other")
         else:
             E.append("supersedes cycle: " + " → ".join(cyc))
+    for n, successors in m.superseded_by.items():
+        if len(successors) > 1:
+            pending, visited, latest = successors[:], set(), set()
+            while pending:
+                successor = pending.pop()
+                if successor in visited:
+                    continue
+                visited.add(successor)
+                if m.superseded_by[successor]:
+                    pending.extend(m.superseded_by[successor])
+                else:
+                    latest.add(successor)
+            if len(latest) > 1:
+                E.append(f"{n} has competing Accepted successors ({', '.join(sorted(latest))}); reconcile them "
+                         "in an Accepted record that supersedes both")
 
     # Records.
     for n, r in m.records.items():
@@ -800,10 +993,13 @@ def check(root: Path, allow_drafts: bool = False) -> tuple[list[str], list[str]]
                 E.append(f"{where}: status {r.status!r} must start with {', '.join(OWN_STATUSES)}")
         if ": " in r.status:
             E.append(f"{where}: put the status's note in brackets, without a colon: {r.status!r}")
-        if not DATE.match(r.date):
-            E.append(f"{where}: date {r.date!r} isn't YYYY-MM-DD")
+        if not valid_date(r.date):
+            E.append(f"{where}: date {r.date!r} isn't a valid YYYY-MM-DD date")
         if r.area not in m.area_by_slug:
             E.append(f"{where}: area {r.area!r} isn't one of {', '.join(a.slug for a in m.areas)}")
+        for area in r.other_areas:
+            if area not in m.area_by_slug or area == r.area:
+                E.append(f"{where}: also-applies-to must name another existing area, got {area!r}")
         if r.rule and not RULE_OPT_OUT.match(r.rule.strip()):
             E.append(f'{where}: rule {r.rule!r} must be "none (<reason>)"')
         for key, item in r.bad_links:
@@ -820,17 +1016,17 @@ def check(root: Path, allow_drafts: bool = False) -> tuple[list[str], list[str]]
                     E.append(f"{where}: {key} lists {t}, which doesn't exist")
                 elif key in ("amends", "supersedes") and t in m.records and m.records[t].own == "Rejected":
                     E.append(f"{where}: {key} lists {t}, which was rejected")
-        strict = r.date >= STRICT_FROM
-        if r.summary and len(r.summary) > TITLE_MAX:
-            E.append(f"{where}: its summary is {len(r.summary)} characters (at most {TITLE_MAX})")
-        if strict and len(r.title) > TITLE_MAX:
-            E.append(f"{where}: its title is {len(r.title)} characters (at most {TITLE_MAX})")
+        strict = r.date >= cfg.STRICT_FROM and n not in cfg.LEGACY_RECORDS
+        if r.summary and len(r.summary) > cfg.TITLE_MAX:
+            E.append(f"{where}: its summary is {len(r.summary)} characters (at most {cfg.TITLE_MAX})")
+        if strict and len(r.title) > cfg.TITLE_MAX:
+            E.append(f"{where}: its title is {len(r.title)} characters (at most {cfg.TITLE_MAX})")
         if strict and r.own in ("Proposed", "Accepted"):
             body = no_comments(strip_blocks(r.rest))
             kept = _strip_sections(body, ("The owner's calls", "As built"))
             count = words(kept)
-            if count > MAX_WORDS:
-                E.append(f"{where} is {count} words (at most {MAX_WORDS}): state the decision, and move the research "
+            if count > cfg.MAX_WORDS:
+                E.append(f"{where} is {count} words (at most {cfg.MAX_WORDS}): state the decision, and move the research "
                          "to the plan or a linked notes file")
         if strict and r.own == "Accepted" and not r.enforced:
             E.append(f"{where}: name what enforces it in enforced-by: a test, a check, a hook, or "
@@ -839,8 +1035,8 @@ def check(root: Path, allow_drafts: bool = False) -> tuple[list[str], list[str]]
             missing = _resolve(root, ref, strict=strict, allow_review=True)
             if missing:
                 E.append(f"{where}: enforced-by names {ref!r}, but {missing}")
-        if strict and m.state(r) == "accepted" and n not in cited_in_rules and not r.rule:
-            E.append(f"{where}: accepted record isn't cited in any area's Rules today "
+        if strict and m.state(r) == "accepted" and (r.area, n) not in cited_in_rules and not r.rule:
+            E.append(f"{where}: accepted record isn't cited in its own area's Rules today "
                      '(add a rule there, or set rule: "none (<reason>)")')
         if r.date > today:
             W.append(f"{where} is dated {r.date}, after today")
@@ -856,8 +1052,8 @@ def check(root: Path, allow_drafts: bool = False) -> tuple[list[str], list[str]]
                 E.append(f"{p.path.name}: unknown front matter key {key!r} (known: {', '.join(PLAN_KEYS)})")
         if p.status not in PLAN_STATUSES:
             E.append(f"{p.path.name}: status {p.status!r} isn't one of {', '.join(PLAN_STATUSES)}")
-        if p.date and not DATE.match(p.date):
-            E.append(f"{p.path.name}: date {p.date!r} isn't YYYY-MM-DD")
+        if not valid_date(p.date):
+            E.append(f"{p.path.name}: date {p.date!r} isn't a valid YYYY-MM-DD date")
         for t in p.records:
             if t not in m.records:
                 E.append(f"{p.path.name}: records lists {t}, which doesn't exist")
@@ -873,9 +1069,16 @@ def check(root: Path, allow_drafts: bool = False) -> tuple[list[str], list[str]]
         if not block_pattern(name).search(readme):
             E.append(f"README.md has no generated {name} block: add the lines "
                      f"'{BEGIN.format(name=name)}' and '{END.format(name=name)}' where it goes, then run sync")
-    for path, text in m.synced().items():
+    synced = m.synced()
+    managed = m.managed_pointers()
+    for path, text in synced.items():
+        if path.parent != d and path.exists() and path not in managed:
+            E.append(f"{path.relative_to(root)} is hand-written; move it before generating a pointer there")
+            continue
         if not path.exists() or read(path) != text:
             E.append(f"{path.relative_to(root)} is out of date: run `python3 scripts/design_docs.py sync`")
+    for path in sorted(managed - synced.keys()):
+        E.append(f"{path.relative_to(root)} is an obsolete generated pointer: run `python3 scripts/design_docs.py sync`")
 
     # Links between the docs resolve.
     for p in sorted(d.glob("*.md")):
@@ -887,12 +1090,14 @@ def check(root: Path, allow_drafts: bool = False) -> tuple[list[str], list[str]]
                 E.append(f"{p.name} links {target}, which doesn't exist")
 
     # Code cites records that exist; citing a superseded or proposed one is worth a look.
-    files = tracked_files(root)
+    if files is None:
+        files = tracked_files(root)
     if files is not None:
         cites: dict[str, list[str]] = {}
         for f in files:
             rel = f.relative_to(root).as_posix()
-            if rel.startswith(SKIP_CITATIONS_IN) or not f.is_file() or f.stat().st_size > 2_000_000:
+            if (rel.startswith(SKIP_CITATIONS_IN) or not f.resolve().is_relative_to(root.resolve())
+                    or not f.is_file() or f.stat().st_size > 2_000_000):
                 continue
             data = f.read_bytes()
             if b"\0" in data[:4096]:
@@ -912,36 +1117,76 @@ def check(root: Path, allow_drafts: bool = False) -> tuple[list[str], list[str]]
 
 # ---- Claiming numbers ----------------------------------------------------------------------------------------------
 
+def git_output(root: Path, *args: str, stdin: str | None = None) -> str:
+    result = git(root, *args, stdin=stdin)
+    if result.returncode:
+        raise ProjectError(f"git {args[0]} failed: {result.stderr.strip() or 'unknown error'}")
+    return result.stdout
+
+
+def _remote_refs(root: Path, remote: str, pattern: str) -> dict[str, str]:
+    return {ref: oid for oid, ref in (line.split("\t", 1) for line in
+                                     git_output(root, "ls-remote", "--", remote, pattern).splitlines())}
+
+
+def _matches_numbered_path(path: str, pattern: str) -> bool:
+    # Path.glob uses '*' per path segment. Translate bracket sets too, for NUMBERED's digit patterns.
+    parts, globs = path.split("/"), pattern.split("/")
+    if "**" in globs:
+        pos = globs.index("**")
+        return any(_matches_numbered_path("/".join(parts[:pos] + parts[end:]), "/".join(globs[:pos] + globs[pos + 1:]))
+                   for end in range(pos, len(parts) + 1))
+    return len(parts) == len(globs) and all(fnmatch.fnmatchcase(p, g) for p, g in zip(parts, globs))
+
+
+def _remote_numbered_files(root: Path, remote: str, pattern: str) -> list[str]:
+    oid = _remote_refs(root, remote, "HEAD").get("HEAD")
+    if not oid:
+        return []
+    if git(root, "cat-file", "-e", f"{oid}^{{tree}}").returncode:
+        git_output(root, "fetch", "--no-tags", "--no-write-fetch-head", "--", remote, oid)
+    return [Path(path).name for path in git_output(root, "ls-tree", "-r", "--name-only", "-z", oid).split("\0")
+            if path and _matches_numbered_path(path, pattern)]
+
+
 def reserve(root: Path, kind: str = "records", remote: str | None = None) -> str:
     """Claim the next free number of a kind, atomically, and return it."""
-    if kind not in NUMBERED:
-        sys.exit(f"no kind {kind!r}: add it to NUMBERED in scripts/design_docs.py")
-    pattern, width = NUMBERED[kind]
+    cfg = settings(root)
+    if kind not in cfg.NUMBERED:
+        raise ProjectError(f"no kind {kind!r}: add it to NUMBERED in {SETTINGS_FILE}")
+    pattern, width = cfg.NUMBERED[kind]
     if git(root, "rev-parse", "--git-dir").returncode:
         sys.exit("claiming a number needs git: run it inside the project's repository")
-    prefix = f"{RESERVE_REF_PREFIX.rstrip('/')}/{kind}/"
+    prefix = f"{cfg.RESERVE_REF_PREFIX.rstrip('/')}/{kind}/"
+    git_output(root, "check-ref-format", prefix + "1")
+    filenames = [p.name for p in root.glob(pattern)]
+    refs = git_output(root, "for-each-ref", "--format=%(refname)", prefix).splitlines()
     if remote:
-        git(root, "fetch", "--quiet", remote, f"+{prefix}*:{prefix}*")  # nothing to fetch yet is fine
-    taken = {int(p.name[:width]) for p in root.glob(pattern) if p.name[:width].isdigit()}
-    refs = git(root, "for-each-ref", "--format=%(refname)", prefix).stdout.split()
+        refs.extend(_remote_refs(root, remote, prefix + "*"))
+        filenames.extend(_remote_numbered_files(root, remote, pattern))
+    taken = {int(name[:width]) for name in filenames if name[:width].isdigit()}
     taken |= {int(r[len(prefix):]) for r in refs if r[len(prefix):].isdigit()}
-    tree = git(root, "mktree", stdin="").stdout.strip()
+    tree = git_output(root, "mktree", stdin="").strip()
     n = max(taken, default=0) + 1
     for _ in range(200):
+        if n >= 10 ** width:
+            raise ProjectError(f"{kind}: no {width}-digit numbers remain (next would be {n})")
         num, ref = str(n).zfill(width), f"{prefix}{str(n).zfill(width)}"
         # A commit of its own, so that two claims never point at the same object.
-        commit = git(root, "-c", "user.name=design-docs", "-c", "user.email=design-docs@localhost", "commit-tree",
-                     tree, "-m", f"claims {kind} {num} ({uuid.uuid4()})").stdout.strip()
+        commit = git_output(root, "-c", "user.name=design-docs", "-c", "user.email=design-docs@localhost",
+                            "commit-tree", tree, "-m", f"claims {kind} {num} ({uuid.uuid4()})").strip()
         if git(root, "update-ref", ref, commit, "").returncode == 0:  # "" = the ref must not exist yet
             if not remote:
                 return num
-            pushed = git(root, "push", "--quiet", f"--force-with-lease={ref}:", remote, f"{ref}:{ref}")
-            if pushed.returncode == 0:
+            pushed = git(root, "push", "--porcelain", f"--force-with-lease={ref}:", "--", remote, f"{commit}:{ref}")
+            if pushed.returncode == 0 and any(line.startswith("*\t") for line in pushed.stdout.splitlines()):
                 return num
-            git(root, "update-ref", "-d", ref)
-            if "stale info" not in pushed.stderr and "rejected" not in pushed.stderr:
-                sys.exit(f"couldn't claim {kind} {num} on {remote}: {pushed.stderr.strip()}")
-            git(root, "fetch", "--quiet", remote, f"+{prefix}*:{prefix}*")
+            winner = _remote_refs(root, remote, ref).get(ref)
+            if winner == commit:  # The server accepted our claim even if the connection failed afterward.
+                return num
+            git(root, "update-ref", "-d", ref, commit)
+            if not winner:
+                raise ProjectError(f"couldn't claim {kind} {num} on {remote}: {pushed.stderr.strip() or pushed.stdout.strip()}")
         n += 1
     sys.exit(f"couldn't claim a {kind} number")
 
@@ -949,12 +1194,20 @@ def reserve(root: Path, kind: str = "records", remote: str | None = None) -> str
 # ---- Commands ------------------------------------------------------------------------------------------------------
 
 def sync(root: Path) -> list[str]:
+    model = Model(root)
+    synced, managed = model.synced(), model.managed_pointers()
     changed = []
-    for path, text in Model(root).synced().items():
+    for path in synced:
+        if path.parent != model.design and path.exists() and path not in managed:
+            raise ProjectError(f"{path.relative_to(root)} is hand-written; move it before generating a pointer there")
+    for path, text in synced.items():
         if not path.exists() or read(path) != text:
             path.parent.mkdir(parents=True, exist_ok=True)
             write(path, text)
             changed.append(str(path.relative_to(root)))
+    for path in sorted(managed - synced.keys()):
+        path.unlink()
+        changed.append(str(path.relative_to(root)))
     return changed
 
 
@@ -965,8 +1218,10 @@ def new(root: Path, title: str, area: str, remote: str | None, draft: bool = Fal
     template = m.design / "templates" / "decision.md"
     if not template.exists():
         sys.exit(f"{template.relative_to(root)} is missing")
-    if len(title) > TITLE_MAX:
-        print(f"note: the title is {len(title)} characters; the check wants {TITLE_MAX} at most")
+    if not title.strip() or any(ch in title for ch in "\n\r"):
+        raise ProjectError("write the decision as a non-empty single-line title")
+    if len(title) > m.settings.TITLE_MAX:
+        print(f"note: the title is {len(title)} characters; the check wants {m.settings.TITLE_MAX} at most")
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:60].rstrip("-") or "decision"
     if draft:
         path = m.design / f"draft-{slug}.md"
@@ -984,9 +1239,8 @@ def new(root: Path, title: str, area: str, remote: str | None, draft: bool = Fal
     text = re.sub(r"^area: .*$", f"area: {area}", text, count=1, flags=re.M)
     write(path, text)
     sync(root)
-    if RESERVE_REMOTE and not remote:
-        print(f"note: {num} is claimed in this clone only; push {RESERVE_REF_PREFIX.rstrip('/')}/records/{num} "
-              "with the commit")
+    if m.settings.RESERVE_REMOTE and not remote:
+        print(f"note: {num} is claimed in this clone only; other clones may choose the same number")
     return path
 
 
@@ -1052,17 +1306,57 @@ def renumber(root: Path, file: str, remote: str | None) -> None:
             print(f"  … and {len(mentions) - 40} more")
 
 
-def _changed_files(root: Path, base: str) -> list[str]:
-    """POSIX relative paths changed since base (including staged and untracked non-ignored files for HEAD)."""
-    out: list[str] = []
-    res = git(root, "diff", "--name-only", base)
-    if res.returncode == 0:
-        out.extend(f for f in res.stdout.splitlines() if f.strip())
+def _review_base(root: Path, base: str) -> str | None:
+    git_output(root, "rev-parse", "--git-dir")
+    head = git(root, "rev-parse", "--verify", "HEAD")
     if base == "HEAD":
-        untracked = git(root, "ls-files", "--others", "--exclude-standard")
-        if untracked.returncode == 0:
-            out.extend(f for f in untracked.stdout.splitlines() if f.strip())
-    return list(dict.fromkeys(out))
+        return head.stdout.strip() if head.returncode == 0 else None
+    target = git(root, "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}")
+    if target.returncode or head.returncode:
+        raise ProjectError(f"cannot resolve diff base {base!r} and HEAD to commits; fetch the base first")
+    result = git(root, "merge-base", target.stdout.strip(), head.stdout.strip())
+    if result.returncode:
+        raise ProjectError(f"{base!r} and HEAD have no available merge base; fetch the base history")
+    return result.stdout.strip()
+
+
+def _changed_files(root: Path, base: str, staged: bool = False) -> tuple[str | None, list[str]]:
+    comparison = _review_base(root, base)
+    args = ["--cached"] if staged else []
+    if comparison:
+        args.append(comparison)
+    elif not staged:
+        out = [f for f in git_output(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").split("\0")
+               if f]
+        return None, list(dict.fromkeys(out))
+    out = [f for f in git_output(root, "diff", "--name-only", "--no-renames", "-z", *args).split("\0") if f]
+    if base == "HEAD" and not staged:
+        out.extend(f for f in git_output(root, "ls-files", "-z", "--others", "--exclude-standard").split("\0") if f)
+    return comparison, list(dict.fromkeys(out))
+
+
+def history_errors(root: Path, git_root: Path, base: str, staged: bool) -> list[str]:
+    comparison, changed = _changed_files(git_root, base, staged)
+    if comparison is None:
+        return []
+    old_paths = set(git_output(git_root, "ls-tree", "-r", "--name-only", "-z", comparison, "--", "docs/design").split("\0"))
+    changes = []
+    for path in changed:
+        if path not in old_paths or not re.fullmatch(r"docs/design/[0-9]{4}-[^/]+\.md", path):
+            continue
+        old_front, old_body, _ = parse_front(git_output(git_root, "show", f"{comparison}:{path}"))
+        if first_word(str((old_front or {}).get("status", ""))) != "Accepted":
+            continue
+        p = root / path
+        if not p.is_file():
+            changes.append(f"{path}: keep the Accepted record in history; supersede it in a new record")
+            continue
+        _, new_body, _ = parse_front(read(p))
+        sections = ("The owner's calls", "As built")
+        if _strip_sections(block_pattern("header").sub("", old_body), sections).strip() != (
+                _strip_sections(block_pattern("header").sub("", new_body), sections).strip()):
+            changes.append(f"{path}: Accepted decision text changed; capture the change in a new record")
+    return changes
 
 
 def context_for(root: Path, files: list[str], diff_base: str | None = None) -> dict:
@@ -1071,14 +1365,14 @@ def context_for(root: Path, files: list[str], diff_base: str | None = None) -> d
     m = Model(root)
     rels: list[str] = []
     if diff_base:
-        rels.extend(_changed_files(root, diff_base))
+        rels.extend(_changed_files(root, diff_base)[1])
     for f in files:
         p = Path(f)
         p = p.resolve() if p.is_absolute() else (root / p).resolve()
         try:
             rels.append(p.relative_to(root).as_posix())
         except ValueError:
-            rels.append(Path(f).as_posix().lstrip("./"))
+            raise ProjectError(f"path is outside the project: {f}") from None
     rels = list(dict.fromkeys(rels))
 
     areas_out = []
@@ -1086,16 +1380,23 @@ def context_for(root: Path, files: list[str], diff_base: str | None = None) -> d
         matched = [r for r in rels if any(_glob_match(r, pat) for pat in a.paths)]
         if matched:
             p = m.design / a.page
-            rules = [b[2:] for b in _real_rules(_rules(read(p)))] if p.exists() else []
+            text = read(p) if p.exists() else ""
+            rules, proposed = [], [b[2:] for b in _real_rules(_rules(text, PROPOSED_HEADING))]
+            for b in _real_rules(_rules(text)):
+                cited = [m.state(m.records[n]) if n in m.records else None for n, _ in RECORD_LINK.findall(b)]
+                if "proposed" in cited:
+                    proposed.append(b[2:])
+                elif all(state == "accepted" for state in cited):
+                    rules.append(b[2:])
             areas_out.append({"slug": a.slug, "name": a.name, "page": f"docs/design/{a.page}",
-                              "matched_files": matched, "rules": rules})
+                              "matched_files": matched, "rules": rules, "proposed_rules": proposed})
 
     cites: dict[str, list[str]] = {}
     for rel in rels:
         if rel.startswith(SKIP_CITATIONS_IN):
             continue
         f = root / rel
-        if not f.is_file() or f.stat().st_size > 2_000_000:
+        if not f.resolve().is_relative_to(root) or not f.is_file() or f.stat().st_size > 2_000_000:
             continue
         data = f.read_bytes()
         if b"\0" in data[:4096]:
@@ -1137,6 +1438,8 @@ def format_context(ctx: dict) -> str:
             lines.extend(f"- {r}" for r in a["rules"])
         else:
             lines.append("- _None yet._")
+        if a["proposed_rules"]:
+            lines.extend(["", "Proposed rules:"] + [f"- {r}" for r in a["proposed_rules"]])
         lines.append("")
     if ctx["cited_records"]:
         lines.append("## Cited in these files")
@@ -1153,29 +1456,35 @@ def format_context(ctx: dict) -> str:
     return "\n".join(lines).rstrip()
 
 
-def diff_summary(root: Path, base: str) -> dict:
+def diff_summary(root: Path, base: str, *, git_root: Path | None = None, staged: bool = False) -> dict:
     """Summarize human-review alignment signals for changes relative to base."""
     root = Path(root).resolve()
-    changed = _changed_files(root, base)
+    git_root = git_root or root
+    comparison, changed = _changed_files(git_root, base, staged)
     docs_changed = [f for f in changed if f.startswith("docs/design/")]
     code_changed = [f for f in changed if not f.startswith("docs/design/")]
-    ctx = context_for(root, code_changed)
+    ctx = context_for(root, [f for f in code_changed if (root / f).resolve().is_relative_to(root)])
 
     added_lines: list[tuple[str, str]] = []
-    res = git(root, "diff", "-U0", base, "--", "docs/design")
-    cur_file = ""
-    if res.returncode == 0:
-        for line in res.stdout.splitlines():
-            if line.startswith("+++ b/"):
-                cur_file = line[6:]
-            elif line.startswith("+") and not line.startswith("+++"):
-                added_lines.append((cur_file, line[1:]))
-    if base == "HEAD":
-        for f in docs_changed:
-            p = root / f
-            if p.is_file() and git(root, "ls-files", "--error-unmatch", f).returncode != 0:
-                for line in read(p).splitlines():
-                    added_lines.append((f, line))
+    args = ["--cached"] if staged else []
+    if comparison:
+        args.append(comparison)
+    for f in docs_changed:
+        p = root / f
+        if not p.is_file() or not p.resolve().is_relative_to(root):
+            continue
+        if not staged and (not comparison or git(git_root, "ls-files", "--error-unmatch", "--", f).returncode != 0):
+            added_lines.extend((f"{f}:{i}", line) for i, line in enumerate(read(p).splitlines(), 1))
+            continue
+        line_num = 0
+        for line in git_output(git_root, "diff", "--no-ext-diff", "--no-color", "--no-renames", "-U0",
+                               *args, "--", f).splitlines():
+            hunk = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)", line)
+            if hunk:
+                line_num = int(hunk.group(1))
+            elif line_num and line.startswith("+"):
+                added_lines.append((f"{f}:{line_num}", line[1:]))
+                line_num += 1
 
     new_calls, new_opt_outs, new_reviews = [], [], []
     for fname, line in added_lines:
@@ -1247,6 +1556,9 @@ def merge_driver(base_path: Path, ours_path: Path, theirs_path: Path) -> int:
         write(fb, base_clean)
         write(ft, theirs_clean)
         res = subprocess.run(["git", "merge-file", "-p", str(fo), str(fb), str(ft)], capture_output=True, text=True)
+        if not 0 <= res.returncode <= 127:
+            print(res.stderr.strip(), file=sys.stderr)
+            return 129  # Git treats this as a driver failure and keeps the working copy.
         merged = re.sub(r"<<<DESIGN_DOCS_GENERATED:([a-z-]+)>>>",
                         lambda m: saved.get(m.group(1), make_block(m.group(1), "")), res.stdout)
         write(ours_path, merged)
@@ -1425,12 +1737,16 @@ def _dropped_note(v1: str) -> str:
     return "; ".join(p for p in kept if len(p.split()) >= 2)
 
 
-def adopt(root: Path) -> None:
+def adopt(root: Path, dry_run: bool = False) -> None:
     d = root / "docs" / "design"
     readme_path = d / "README.md"
     readme = read(readme_path)
-    today = datetime.date.today().isoformat()
     report: list[str] = []
+    unresolved: list[str] = []
+    planned: dict[Path, str] = {}
+    if not dry_run and git(root, "rev-parse", "--is-inside-work-tree").returncode == 0:
+        if git_output(root, "status", "--porcelain", "--untracked-files=all", "--", "docs/design").strip():
+            raise ProjectError("adopt requires clean docs/design files; use adopt --dry-run to review the migration")
 
     # The old index: which section (and so which area page) each record sits under, its title and status.
     rows: dict[str, dict] = {}
@@ -1466,7 +1782,7 @@ def adopt(root: Path) -> None:
             continue
         lines = text.split("\n")
         if not re.match(r"# \d{4}\. ", lines[0]):
-            report.append(f"{p.name}: no '# NNNN. ' title line, so it was left as it is")
+            unresolved.append(f"{p.name}: supply a '# NNNN. ' title line")
             continue
         i, header, key = 1, {}, None
         while i < len(lines) and not lines[i].strip():
@@ -1563,50 +1879,48 @@ def adopt(root: Path) -> None:
     # Areas: from the index section. A superseded record takes its successor's area; a rejected one, the area of
     # a record its status or header names.
     area_of = {n: section_area.get(rows.get(n, {}).get("section") or "") for n in old}
-    for _ in range(10):
+    while True:
+        assigned = 0
         for n in old:
             if area_of[n]:
                 continue
             near = [x for x in old if n in fwd[x]["supersedes"]]
             near += re.findall(rf"(?<![\w/.-])({ADOPT_ID})(?![\w-])", _unlink(" ".join(statuses[n])))
             near += [x for k in ("builds-on", "amends", "related") for x in fwd[n][k]]
-            for x in near:
-                if x in old and x != n and area_of.get(x):
-                    area_of[n] = area_of[x]
-                    break
+            matching = {area_of[x] for x in near if x != n and area_of.get(x)}
+            if len(matching) == 1:
+                area_of[n] = matching.pop()
+                assigned += 1
+        if not assigned:
+            break
     m = Model(root)
-    fallback = m.areas[-1].slug if m.areas else ""
     unplaced = [n for n in old if not area_of[n]]
-    for n in unplaced:
-        area_of[n] = fallback
     if unplaced:
-        report.append(f"no area could be worked out for {', '.join(unplaced)}; they were put under {fallback!r}: "
-                      "check them")
+        unresolved.append(f"no unambiguous area for {', '.join(unplaced)}; place them under an area in the old index")
 
-    odd, summaries, dates, dropped = [], 0, [], []
+    summaries, dropped = 0, []
     for n, o in old.items():
-        status = _own_status(o["header"].get("Status", "Accepted"))
+        status = _own_status(o["header"].get("Status") or rows.get(n, {}).get("status", ""))
         lost = _dropped_note(o["header"].get("Status", ""))
         if lost:
             dropped.append(f"{n} ({lost})")
         if first_word(status) not in OWN_STATUSES:
-            odd.append(f"{n} ({status})")
+            unresolved.append(f"{o['path'].name}: supply a recognized Status (got {status!r})")
         date = re.search(r"\d{4}-\d{2}-\d{2}", o["header"].get("Date", ""))
-        front = {"status": status, "date": date.group(0) if date else today, "area": area_of[n]}
-        dates.append(front["date"])
+        if not date or not valid_date(date.group(0)):
+            unresolved.append(f"{o['path'].name}: supply a valid Date")
+        front = {"status": status, "date": date.group(0) if date else "", "area": area_of[n]}
         title = rows.get(n, {}).get("title", "")
         if title and title != o["title"]:
             front["summary"] = title
             summaries += 1
         for k in ("builds-on", "amends", "supersedes", "related"):
             front[k] = [x + (f" ({notes[(n, k, x)]})" if notes.get((n, k, x)) else "") for x in sorted(fwd[n][k])]
-        write(o["path"], dump_front(front, RECORD_KEYS) + "\n" + o["h1"] + "\n\n" + o["body"])
+        planned[o["path"]] = dump_front(front, RECORD_KEYS) + "\n" + o["h1"] + "\n\n" + o["body"]
     report.append(f"{len(old)} records moved to front matter; {summaries} keep their index line as a summary")
     if dropped:
         report.append(f"{len(dropped)} statuses also named their amendments, so they kept only their first word; "
                       "what else they said, to carry into Rules today where it's still true: " + "; ".join(dropped))
-    if odd:
-        report.append("statuses that aren't Proposed, Accepted or Rejected, to set by hand: " + ", ".join(odd))
 
     # Plans: their group in the old Plans section becomes their status.
     groups = {"open": "open", "proposed, not started": "proposed", "proposed": "proposed", "on hold": "on-hold",
@@ -1627,31 +1941,64 @@ def adopt(root: Path) -> None:
             continue
         info = plan_info.get(p.name)
         if not info:
-            report.append(f"{p.name} wasn't listed under Plans; it's marked proposed")
-            info = {"status": "proposed", "summary": ""}
+            old_status = re.search(r"^- \*\*Status:\*\* *([a-z-]+)", text, re.M | re.I)
+            status = old_status.group(1).lower() if old_status else ""
+            if status not in PLAN_STATUSES:
+                unresolved.append(f"{p.name}: put it under its status in the old Plans list")
+            else:
+                report.append(f"{p.name} wasn't listed under Plans; it's marked {status}")
+            info = {"status": status, "summary": ""}
         h1 = re.search(r"^# (?:Plan: )?(.+)$", text, re.M)
         info["summary"] = _drop_title(info["summary"], h1.group(1) if h1 else "")
         recs = re.search(r"^- \*\*Records?:\*\*(.*(?:\n[ \t]+.*)*)", text, re.M)
         ids = _ids(recs.group(1)) if recs else _ids(info["summary"])
         date = re.search(r"^- \*\*Date:\*\* *(\d{4}-\d{2}-\d{2})", text, re.M)
-        front = {"status": info["status"], "date": date.group(1) if date else today, "summary": info["summary"],
+        if not date or not valid_date(date.group(1)):
+            unresolved.append(f"{p.name}: supply a valid Date")
+        front = {"status": info["status"], "date": date.group(1) if date else "", "summary": info["summary"],
                  "records": [x for x in ids if x in old or x in m.records]}
-        write(p, dump_front(front, PLAN_KEYS) + "\n" + text)
+        planned[p] = dump_front(front, PLAN_KEYS) + "\n" + text
 
-    # README: the plans and the index become generated blocks; the text around them stays.
-    for heading, name, keep_intro in (("Plans", "plans", False), ("Index", "index", True)):
+    if unresolved:
+        raise ProjectError("resolve these migration inputs before applying:\n- " + "\n- ".join(unresolved))
+    if not planned and all(block_pattern(n).search(readme) for n in ("plans", "index")):
+        print("No legacy records or plans to adopt.")
+        return
+
+    # Replace known legacy lists, while keeping prose and any existing generated blocks for sync.
+    for heading, name in (("Plans", "plans"), ("Index", "index")):
         span = _section(readme, heading)
         if not span:
             report.append(f"README.md has no '## {heading}' section: add the {name} block by hand")
             continue
         body = readme[span[0]:span[1]]
-        intro = ""
-        if keep_intro:
-            k = re.search(r"^### ", body, re.M)
-            intro = (body[: k.start()] if k else body).strip("\n")
-        new_body = "\n\n" + (intro + "\n\n" if intro else "") + make_block(name, "") + "\n\n"
+        if block_pattern(name).search(body):
+            continue
+        keep, known_group = [], False
+        for line in body.split("\n"):
+            clean = line.strip()
+            if name == "plans":
+                if clean.rstrip(":").lower() in groups and clean.endswith(":"):
+                    known_group = True
+                    continue
+                entry = re.match(r"- \[[^\]]*\]\((plan-[^)]+\.md)\)", clean)
+                if known_group and (clean == "- None yet." or (entry and entry.group(1) in plan_info)):
+                    continue
+            else:
+                if clean.startswith("### "):
+                    known_group = clean[4:] in {*section_area, LAST_SECTION}
+                    if known_group:
+                        continue
+                if known_group and (re.match(r"How it works: \[[^\]]*\]\(architecture-[a-z0-9-]+\.md\)", clean)
+                                    or re.match(r"^\| \[(\d{4})\]\([^)]*\) \| (.+?) \| (.+) \|$", clean)
+                                    or clean == "| # | Decision | Status |"
+                                    or re.fullmatch(r"\|[- :|]+\|", clean)):
+                    continue
+            keep.append(line)
+        notes = "\n".join(keep).strip("\n")
+        new_body = "\n\n" + (notes + "\n\n" if notes else "") + make_block(name, "") + "\n\n"
         readme = readme[: span[0]] + new_body + readme[span[1]:]
-    write(readme_path, readme)
+    planned[readme_path] = readme
 
     # Area pages get a Rules today section (records live in README.md's index).
     for a in m.areas:
@@ -1666,29 +2013,41 @@ def adopt(root: Path) -> None:
                  "(or Call (YYYY-MM-DD): reason for a small call) and the test that pins it. -->\n\n- "
                  + NONE_YET + "\n\n")
         text = text[: h.start()] + rules + text[h.start():] if h else text.rstrip("\n") + "\n\n" + rules
-        write(p, text)
+        planned[p] = text
 
-    # The records converted here keep their length and needn't name what enforces them, even one written today:
-    # the rules apply from the day after the newest of them.
-    script = root / "scripts" / "design_docs.py"
-    if script.exists() and old:
-        valid = []
-        for x in dates:
-            try:
-                valid.append(datetime.date.fromisoformat(x))
-            except ValueError:
-                pass
-        strict = (max(valid or [datetime.date.today()]) + datetime.timedelta(days=1)).isoformat()
-        s = read(script)
-        s2 = re.sub(r'^STRICT_FROM = "[^"]*"', f'STRICT_FROM = "{strict}"', s, count=1, flags=re.M)
-        if s2 != s:
-            write(script, s2)
-            report.append(f"scripts/design_docs.py: STRICT_FROM is {strict}, the day after the newest record "
-                          "converted, so the length, title and enforced-by rules apply to records from then")
+    if old:
+        config = root / SETTINGS_FILE
+        values = json.loads(read(config)) if config.exists() else {}
+        values["LEGACY_RECORDS"] = sorted(set(m.settings.LEGACY_RECORDS) | old.keys())
+        planned[config] = json.dumps(values, indent=2) + "\n"
+        report.append(f"{SETTINGS_FILE}: grandfathered exactly the {len(old)} converted records")
 
-    changed = sync(root)
-    report.append(f"sync rewrote {len(changed)} files")
+    # Render from the proposed files before applying any edits, so the preview includes generated changes.
+    with tempfile.TemporaryDirectory(prefix="design-docs-adopt-") as tmp:
+        preview = Path(tmp)
+        shutil.copytree(d, preview / "docs" / "design")
+        for p, text in planned.items():
+            write(preview / p.relative_to(root), text)
+        for p, text in Model(preview).synced().items():
+            destination = root / p.relative_to(preview)
+            if destination.parent != d and destination.exists() and not block_pattern("claude-rule").search(read(destination)):
+                raise ProjectError(f"{destination.relative_to(root)} is hand-written; move it before generating a pointer")
+            planned[destination] = text
+
+    for p, text in sorted(planned.items()):
+        before = read(p) if p.exists() else ""
+        if before == text:
+            continue
+        if dry_run:
+            name = p.relative_to(root).as_posix()
+            print("".join(difflib.unified_diff(before.splitlines(keepends=True), text.splitlines(keepends=True),
+                                              fromfile=f"a/{name}", tofile=f"b/{name}")), end="")
+        else:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            write(p, text)
     print("\n".join(f"- {line}" for line in report))
+    if dry_run:
+        print("Preview only. Run adopt to apply these changes.")
     print("Still by hand: the README's and CLAUDE.md's rules (see design-docs-as-code), and each area's Rules today.")
 
 
@@ -1706,12 +2065,15 @@ def main(argv: list[str] | None = None) -> int:
                          help="also list the rules in Rules today that cite no test")
     p_check.add_argument("--diff", nargs="?", const="HEAD", default=None, metavar="BASE",
                          help="also print an alignment review summary against BASE (default: HEAD)")
+    p_check.add_argument("--staged", action="store_true", help="check the files in the Git index")
+    p_check.add_argument("--history-base", metavar="BASE", help="also check Accepted decision text against the merge base")
     p_check.add_argument("--allow-drafts", action="store_true",
                          help="allow unfinalized draft-*.md records (useful in offline sandboxes)")
     p_check.add_argument("--json", action="store_true", help="emit machine-readable JSON")
 
     sub.add_parser("sync")
-    sub.add_parser("adopt")
+    migration = sub.add_parser("adopt")
+    migration.add_argument("--dry-run", action="store_true", help="preview the migration, without writing files")
 
     p_ctx = sub.add_parser("context")
     p_ctx.add_argument("files", nargs="*", help="files you are about to change or review")
@@ -1735,17 +2097,20 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("kind", nargs="?", default="records")
         else:
             p.add_argument("file")
-        p.add_argument("--remote", default=RESERVE_REMOTE, help="also claim the number on this git remote")
+        p.add_argument("--remote", help="also claim the number on this git remote (overrides the project setting)")
         p.add_argument("--local", action="store_true", help="claim it in this clone only")
 
     args = ap.parse_args(argv)
     if args.cmd == "merge-driver":
         return merge_driver(args.base, args.ours, args.theirs)
     root = args.root.resolve()
-    remote = None if getattr(args, "local", False) else getattr(args, "remote", None)
-    if not (root / "docs" / "design").is_dir():
+    staged = getattr(args, "staged", False)
+    if not staged and not (root / "docs" / "design").is_dir():
         print(f"no design docs at {root / 'docs' / 'design'}")
         return 1
+    remote = None
+    if args.cmd in ("new", "reserve", "finalize", "renumber") and not args.local and not getattr(args, "draft", False):
+        remote = args.remote or settings(root).RESERVE_REMOTE
     if args.cmd == "sync":
         changed = sync(root)
         print("\n".join(f"updated {c}" for c in changed) or "everything generated was already current")
@@ -1763,24 +2128,40 @@ def main(argv: list[str] | None = None) -> int:
         renumber(root, args.file, remote)
         return 0
     if args.cmd == "adopt":
-        adopt(root)
+        adopt(root, dry_run=args.dry_run)
         return 0
     if args.cmd == "context":
         ctx = context_for(root, args.files, diff_base=args.diff)
         print(json.dumps(ctx, indent=2) if args.json else format_context(ctx))
         return 0
 
-    allow_drafts = getattr(args, "allow_drafts", False)
+    if staged:
+        with staged_snapshot(root) as (snapshot, files):
+            return report_check(snapshot, root, args, files=files)
+    return report_check(root, root, args)
+
+
+def report_check(root: Path, git_root: Path, args: argparse.Namespace, *, files: list[Path] | None = None) -> int:
     as_json = getattr(args, "json", False)
+    allow_drafts = getattr(args, "allow_drafts", False)
     diff_base = getattr(args, "diff", None)
-    errors, warnings = check(root, allow_drafts=allow_drafts)
+    history_base = getattr(args, "history_base", None)
+    staged = getattr(args, "staged", False)
     m = Model(root)
-    loose = untested(root) if not errors else []
+    errors, warnings = check(root, allow_drafts=allow_drafts, files=files, model=m)
+    loose = untested(root, m)
     rules = sum(len(_real_rules(_rules(read(m.design / a.page)))) for a in m.areas if (m.design / a.page).exists())
     accepted = [r for r in m.records.values() if m.state(r) == "accepted"]
-    test_enforced = sum(1 for r in accepted if any(not _is_review(ref) for ref in r.enforced))
+    with_checks = sum(1 for r in accepted if any(not _is_review(ref) for ref in r.enforced))
     review_only = sum(1 for r in accepted if r.enforced and all(_is_review(ref) for ref in r.enforced))
-    summary = diff_summary(root, diff_base) if diff_base else None
+    summary = None
+    try:
+        if history_base:
+            errors.extend(history_errors(root, git_root, history_base, staged))
+        if diff_base:
+            summary = diff_summary(root, diff_base, git_root=git_root, staged=staged)
+    except ProjectError as e:
+        errors.append(str(e))
 
     if as_json:
         payload = {
@@ -1790,7 +2171,7 @@ def main(argv: list[str] | None = None) -> int:
             "counts": {
                 "records": len(m.records),
                 "accepted": len(accepted),
-                "test_enforced": test_enforced,
+                "records_with_check_references": with_checks,
                 "review_only": review_only,
                 "areas": len(m.areas),
                 "plans": len(m.plans),
@@ -1810,12 +2191,12 @@ def main(argv: list[str] | None = None) -> int:
     for e in errors:
         print(f"error: {e}")
     if errors:
-        print(f"{len(errors)} problem(s) in {root / 'docs' / 'design'}")
+        print(f"{len(errors)} problem(s) in {git_root / 'docs' / 'design'}")
         return 1
     if getattr(args, "untested", False):
         for page, rule in loose:
             print(f"untested: {page}: {rule}")
-    print(f"design docs OK: {len(m.records)} records ({test_enforced} test-enforced, {review_only} review-only), "
+    print(f"design docs OK: {len(m.records)} records ({with_checks} with check references, {review_only} review-only), "
           f"{len(m.areas)} areas, {len(m.plans)} plans; {rules} rules, {len(loose)} without a test")
     if summary is not None:
         print()
@@ -1824,4 +2205,11 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except ProjectError as error:
+        if "check" in sys.argv[1:] and "--json" in sys.argv[1:]:
+            print(json.dumps({"ok": False, "errors": [str(error)], "warnings": []}))
+        else:
+            print(f"error: {error}", file=sys.stderr)
+        sys.exit(1)

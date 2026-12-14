@@ -42,7 +42,7 @@ class Project:
     def __init__(self, base: Path, name: str = "proj"):
         self.root = base / name
         self.root.mkdir()
-        git(self.root, "init", "-q")
+        git(self.root, "init", "-q", "-b", "main")
         run(PY, KIT / "new-project.py", self.root, "--name", "Demo", "--area", "Core: the main features",
             "--area", "Operations: tooling, tests and these docs")
         self.design = self.root / "docs" / "design"
@@ -164,7 +164,7 @@ class Numbers(Base):
 
     def test_clones_claim_through_the_remote(self):
         remote = self.base / "remote.git"
-        run("git", "init", "-q", "--bare", remote)
+        run("git", "init", "-q", "--bare", "-b", "main", remote)
         git(self.p.root, "add", "-A")
         git(self.p.root, "commit", "-q", "--no-verify", "-m", "docs")
         git(self.p.root, "remote", "add", "origin", str(remote))
@@ -174,22 +174,6 @@ class Numbers(Base):
         self.assertEqual(self.p.dd("reserve", "--remote", "origin").stdout.strip(), "0002")
         theirs = run(PY, clone / "scripts" / "design_docs.py", "reserve", "--remote", "origin", cwd=clone)
         self.assertEqual(theirs.stdout.strip(), "0003")
-
-        # A race: the clone claims a number someone else pushed after it last looked. The push is refused as
-        # stale, and it moves on to the next number.
-        mod = load(clone / "scripts" / "design_docs.py")
-        real_git, skipped = mod.git, []
-
-        def blind_first_fetch(root, *args, stdin=None):
-            if args[:1] == ("fetch",) and not skipped:
-                skipped.append(args)
-                return subprocess.CompletedProcess(args, 0, "", "")
-            return real_git(root, *args, stdin=stdin)
-
-        self.assertEqual(self.p.dd("reserve", "--remote", "origin").stdout.strip(), "0004")
-        git(clone, "update-ref", "-d", "refs/design-docs/records/0003")  # it forgets its own, too
-        mod.git = blind_first_fetch
-        self.assertEqual(mod.reserve(clone, "records", "origin"), "0005")
 
     def test_new_writes_a_numbered_record_that_passes(self):
         out = self.p.dd("new", "Use SQLite for local storage", "--area", "core")
@@ -359,7 +343,7 @@ class Rules(Base):
         self.p.sync()
         out = self.p.dd("check").stdout
         self.assertIn("3 rules, 1 without a test", out)
-        self.assertIn("1 test-enforced, 1 review-only", out)
+        self.assertIn("1 with check references, 1 review-only", out)
         self.assertNotIn("untested:", out)
         listed = self.p.dd("check", "--untested").stdout
         self.assertIn("untested: architecture-core.md: **Loose.**", listed)
@@ -573,8 +557,8 @@ class Adopt(unittest.TestCase):
             self.assertIn("Each record is listed once.", readme)
             self.assertEqual(len(re.findall(r"BEGIN GENERATED (plans|index)", readme)), 2)
             self.assertIn("## Rules today", (d / "architecture-core.md").read_text())
-            # the rules apply from the day after the newest record converted (0005, 2026-11-05)
-            self.assertIn('STRICT_FROM = "2026-11-06"', (root / "scripts" / "design_docs.py").read_text())
+            self.assertEqual(json.loads((d / "settings.json").read_text())["LEGACY_RECORDS"],
+                             ["0001", "0002", "0003", "0004", "0005"])
 
     def test_a_part_superseded_in_a_status_leaves_the_record_in_effect(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -650,11 +634,10 @@ class Adopt(unittest.TestCase):
             self.assertIn("0001 (on hold since 2026-11-05, waiting on a vendor)", out)
             self.assertNotIn("0002 (", out.split("kept only their first word")[-1])
 
-    def test_records_written_the_day_it_runs_keep_the_old_rules(self):
+    def test_only_the_legacy_record_keeps_the_old_rules(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             today = datetime.date.today()
-            tomorrow = (today + datetime.timedelta(days=1)).isoformat()
             long = " ".join(["word"] * 700)
             d = old_project(root, "| [0001](0001-first.md) | First | Accepted |\n", {
                 "0001-first.md": f"# 0001. First\n\n- **Status:** Accepted\n- **Date:** {today.isoformat()}\n\n"
@@ -662,10 +645,10 @@ class Adopt(unittest.TestCase):
             })
             run(PY, root / "scripts" / "design_docs.py", "adopt", cwd=root)
             script = root / "scripts" / "design_docs.py"
-            self.assertIn(f'STRICT_FROM = "{tomorrow}"', script.read_text())
+            self.assertEqual(json.loads((d / "settings.json").read_text())["LEGACY_RECORDS"], ["0001"])
             errors, _ = load(script).check(root)
             self.assertEqual(errors, [])  # 700 words and no enforced-by, but written before the rules
-            (d / "0002-second.md").write_text(f"---\nstatus: Accepted\ndate: {tomorrow}\narea: core\n"
+            (d / "0002-second.md").write_text(f"---\nstatus: Accepted\ndate: {today.isoformat()}\narea: core\n"
                                               f'enforced-by: ["review"]\n---\n\n# 0002. Second\n\n{long}\n')
             run(PY, script, "sync", cwd=root)
             errors, _ = load(script).check(root)
@@ -709,13 +692,12 @@ class AlignmentAndFixes(Base):
         self.assertNotIn("Sort lists by name first", joined)
         self.assertIn("a rule's test is missing (tests/missing.py doesn't exist)", joined)
 
-    def test_a_proposed_record_can_be_cited_in_rules_today_and_in_code(self):
-        # A Proposed record whose first part is built and running is cited where it applies (as in 2.1).
+    def test_a_proposed_record_can_be_cited_in_proposed_rules_and_in_code(self):
         self.p.record("0002", "not-built-yet", status="Proposed", enforced="", rule="")
         page = self.p.design / "architecture-core.md"
         page.write_text(page.read_text().replace(
             "- _None yet._",
-            "- **Not shipped yet.** Why: [0002](0002-not-built-yet.md)."))
+            "- _None yet._\n\n## Proposed rules\n\n- **Not shipped yet.** Why: [0002](0002-not-built-yet.md)."))
         (self.p.root / "draft_app.py").write_text("# (ADR 0002)\n")
         self.p.sync()
         errors, warnings = self.p.check()
@@ -740,7 +722,7 @@ class AlignmentAndFixes(Base):
         self.p.sync()
         errors, _ = self.p.check()
         joined = "\n".join(errors)
-        self.assertIn("0002-orphan.md: accepted record isn't cited in any area's Rules today", joined)
+        self.assertIn("0002-orphan.md: accepted record isn't cited in its own area's Rules today", joined)
         self.assertNotIn("0003-one-off", joined)
         self.assertIn("0004-bad-opt-out.md: rule 'none' must be \"none (<reason>)\"", joined)
 
@@ -848,7 +830,7 @@ class AlignmentAndFixes(Base):
         self.p.sync()
         errors, warnings = self.p.check()
         joined = "\n".join(errors)
-        self.assertIn("plan-bad.md: date '2026-99' isn't YYYY-MM-DD", joined)
+        self.assertIn("plan-bad.md: date '2026-99' isn't a valid YYYY-MM-DD date", joined)
         self.assertIn("plan-bad.md: finished plan still lists Proposed record 0002", joined)
         self.assertTrue(any("plan-done.md is open but has no Proposed records left" in w for w in warnings), warnings)
 

@@ -33,20 +33,32 @@ DEFAULT_AREAS = ["Core: the main features", "Operations: hosting, deploys, tooli
 SECTION = "## Design decisions"
 HOOK = """#!/bin/sh
 # Keep the design docs in step (design-docs-as-code): generated parts current, links and rules intact.
-python3 scripts/design_docs.py check || exit 1
+python3 scripts/design_docs.py check --staged || exit 1
 """
 FIRST_RULE = (
-    "- **Changes to how an area works update its Rules today in the same commit, and real decisions carry a "
-    "record.** Why: [0001](0001-record-design-decisions.md). Test: `scripts/design_docs.py::check`."
+    "- **Accepted records name a check or give a review reason. Records with ongoing rules are cited in their "
+    "area.** Why: [0001](0001-record-design-decisions.md). Test: `scripts/design_docs.py::check`."
 )
 WORKFLOW = """name: design docs
-on: [push, pull_request]
+on: [push, pull_request, merge_group]
+permissions:
+  contents: read
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - run: python3 scripts/design_docs.py check
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - env:
+          DESIGN_DOCS_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          if [ -n "$DESIGN_DOCS_BASE" ]; then
+            python3 scripts/design_docs.py check --history-base "$DESIGN_DOCS_BASE" --diff "$DESIGN_DOCS_BASE"
+          else
+            python3 scripts/design_docs.py check
+          fi
 """
 
 
@@ -91,29 +103,54 @@ def add_claude_pointer(path: Path, template: str) -> str:
     return f"added @AGENTS.md pointer to the end of {path.name}"
 
 
-def install_hook(target: Path, tracked: bool = False) -> str:
-    res = subprocess.run(["git", "-C", str(target), "rev-parse", "--git-path", "hooks"], capture_output=True,
-                         text=True)
-    if res.returncode:
-        return "no pre-commit hook: not a git repository yet (after git init, run new-project.py's HOOK lines)"
-    if tracked:
-        hooks = target / ".githooks"
-    else:
-        hooks = Path(res.stdout.strip())
-        hooks = hooks if hooks.is_absolute() else target / hooks
+def plan_hook(target: Path, tracked: bool = False) -> tuple[Path | None, bool, str]:
+    def git(*args):
+        return subprocess.run(["git", "-C", str(target), *args], capture_output=True, text=True)
+
+    repo = git("rev-parse", "--show-toplevel")
+    if repo.returncode or Path(repo.stdout.strip()).resolve() != target:
+        return None, False, "no pre-commit hook: run the hook setup from the root of an initialized Git repository"
+    where = git("rev-parse", "--path-format=absolute", "--git-path", "hooks")
+    git_dir = git("rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
+    dirs = git_dir.stdout.splitlines()
+    if where.returncode or git_dir.returncode or len(dirs) != 2 or dirs[0] != dirs[1]:
+        return None, False, "no pre-commit hook installed: configure it in the primary worktree"
+    active = (target / where.stdout.strip()).resolve()
+    git_config = git("config", "--get", "core.hooksPath")
+    if git_config.returncode not in (0, 1):
+        return None, False, "no pre-commit hook installed: could not read core.hooksPath"
+    hooks = (target / ".githooks").resolve() if tracked else active
+    set_hooks_path = tracked and git_config.returncode == 1
+    if tracked and git_config.returncode == 0 and active != hooks:
+        return None, False, "core.hooksPath already points elsewhere; add the design docs check to the active hook"
+    if set_hooks_path and active.exists() and any(
+            p.is_file() and not p.name.endswith(".sample") and p.stat().st_mode & 0o111 for p in active.iterdir()):
+        return None, False, "the current hooks directory has active hooks; add the design docs check there"
+    if not hooks.is_relative_to(target):
+        return None, False, "the active hooks directory is outside the project; add the design docs check there"
     hook = hooks / "pre-commit"
     if hook.exists():
-        if "design_docs.py" in hook.read_text(errors="ignore"):
-            return "the pre-commit hook already runs the check"
-        return (f"{hook} already exists, so it was left alone: add the line "
-                "'python3 scripts/design_docs.py check || exit 1' to it")
-    hooks.mkdir(parents=True, exist_ok=True)
-    hook.write_text(HOOK)
-    hook.chmod(0o755)
-    if tracked:
-        subprocess.run(["git", "-C", str(target), "config", "core.hooksPath", ".githooks"], check=True)
-        return "installed tracked pre-commit hook (.githooks/pre-commit) and set core.hooksPath"
-    return f"installed a pre-commit hook that runs the check ({hook.relative_to(target)})"
+        if "design_docs.py check --staged" in hook.read_text(errors="ignore"):
+            return None, set_hooks_path, "the pre-commit hook already runs the staged check"
+        return (None, False, f"{hook} already exists, so it was left alone: add or update the line "
+                "'python3 scripts/design_docs.py check --staged || exit 1'")
+    return hook, set_hooks_path, ""
+
+
+def install_hook(target: Path, plan: tuple[Path | None, bool, str]) -> str:
+    hook, set_hooks_path, note = plan
+    if hook is not None:
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        with hook.open("x", encoding="utf-8") as out:
+            out.write(HOOK)
+        hook.chmod(0o755)
+        note = f"installed a pre-commit hook that runs the staged check ({hook.relative_to(target)})"
+    if set_hooks_path:
+        configured = subprocess.run(["git", "-C", str(target), "config", "--local", "core.hooksPath", ".githooks"])
+        if configured.returncode:
+            return note + "; could not activate .githooks in Git config"
+        return note + " and set core.hooksPath"
+    return note
 
 
 def main() -> int:
@@ -139,6 +176,7 @@ def main() -> int:
     slugs = [a["slug"] for a in areas]
     if len(set(slugs)) != len(slugs):
         sys.exit(f"two areas have the same slug: {slugs}")
+    hook_plan = None if args.no_hook else plan_hook(target, tracked=args.tracked_hook)
 
     today = datetime.date.today().isoformat()
     values = {
@@ -172,8 +210,8 @@ def main() -> int:
         add_section(target / "AGENTS.md", agents_template),
         add_claude_pointer(target / "CLAUDE.md", claude_template),
     ]
-    if not args.no_hook:
-        notes.append(install_hook(target, tracked=args.tracked_hook))
+    if hook_plan is not None:
+        notes.append(install_hook(target, hook_plan))
     if args.ci == "github":
         workflow = target / ".github" / "workflows" / "design-docs.yml"
         if workflow.exists():

@@ -14,7 +14,9 @@ Part of the [architecture overview](architecture.md), which has the diagram of t
 For example:
 - **A session with no update for 6 hours is closed as interrupted when a new one starts.** Why: [NNNN](NNNN-title.md). Test: `tests/test_sessions.py::test_stale_session_closes`.
 - **Lists sort by the name people gave things, then by the date they were added.** Call (YYYY-MM-DD): owner preference. Test: `tests/test_lists.py::test_sort_order`.
-Change, add or remove a line in the same commit as the code that changes the rule. -->
+Change, add or remove a line in the same commit as the code that changes the rule.
+For future behavior, add a separate "## Proposed rules" section. For important current rules, an optional
+Rule ID: followed by an identifier in backticks (e.g. billing.retry-limit) gives it a stable reference. -->
 
 - _None yet._
 
