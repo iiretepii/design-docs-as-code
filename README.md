@@ -88,7 +88,7 @@ Run `sync` after changing the inputs. The checker flags stale generated content.
 | `docs/design/architecture.md` | The overview: what the system is, its areas, the diagram, how data moves between areas | Only when the areas or the flow between them change |
 | `docs/design/plan-<name>.md` | The phased build of one big change, with the owner's calls | While it's built |
 | `AGENTS.md` / `CLAUDE.md` | The rules, for AI agents (single-sourced in `AGENTS.md`; `CLAUDE.md` imports `@AGENTS.md`) | When the rules change |
-| `scripts/design_docs.py` | The check, sync, context lookup, merge driver, and claiming numbers | Rarely; its settings are at the top |
+| `scripts/design_docs.py` | The check, sync, context lookup, merge driver, and claiming numbers | Rarely; keep project settings in `docs/design/settings.json` |
 
 ## Rules today
 
